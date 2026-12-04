@@ -18,7 +18,7 @@ vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../app/src/browser/asse
     }
 });
 
-assert.equal(ready, 1);
+assert.equal(ready, 2);
 for (const url of [
     'http://example.org/',
     'https://youtube.com/',
@@ -33,3 +33,9 @@ assert.equal(inspect({url: 'https://example.org/', type: 'main_frame', method: '
 assert.equal(inspect({url: 'https://example.org/', type: 'main_frame', method: 'POST'}).cancel, true);
 assert.equal(inspect({url: 'https://example.org/', type: 'script', method: 'GET'}).cancel, true);
 console.log('WebExtension request policy passed');
+
+assert.equal(inspect({url: 'https://www.google.com/search?q=android', type: 'main_frame', method: 'GET'}).cancel, false);
+assert.equal(inspect({url: 'https://www.google.com/url?q=https://youtube.com', type: 'main_frame', method: 'GET'}).cancel, true);
+assert.equal(inspect({url: 'https://www.google.com.evil.example/search?q=android', type: 'main_frame', method: 'GET'}).cancel, true);
+assert.equal(inspect({url: 'https://www.google.com/xjs/test.js', type: 'script', method: 'GET'}).cancel, false);
+assert.equal(inspect({url: 'https://tracker.example/script.js', type: 'script', method: 'GET'}).cancel, true);

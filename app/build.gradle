@@ -11,14 +11,21 @@ android {
         applicationId 'dev.jarvis.browser'
         minSdk 30
         targetSdk 36
-        versionCode 1
-        versionName '0.1'
+        versionCode 2
+        versionName '0.2'
+        manifestPlaceholders = [jarvisLabel: 'Jarvis']
         ndk { abiFilters 'arm64-v8a', 'x86_64' }
     }
     flavorDimensions 'engine'
     productFlavors {
         offline { dimension 'engine' }
-        browser { dimension 'engine' }
+        browser {
+            dimension 'engine'
+            if (providers.gradleProperty('sideBySidePreview').isPresent()) {
+                applicationIdSuffix '.preview'
+                manifestPlaceholders = [jarvisLabel: 'Jarvis Preview']
+            }
+        }
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17

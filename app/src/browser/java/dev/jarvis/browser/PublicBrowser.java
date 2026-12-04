@@ -5,7 +5,6 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.view.ViewGroup;
 import android.widget.LinearLayout;
-import java.net.URI;
 import org.json.JSONObject;
 import org.mozilla.geckoview.*;
 
@@ -22,15 +21,15 @@ final class PublicBrowser {
 
     PublicBrowser(MainActivity activity) { this.activity = activity; }
 
-    static boolean allows(String url) {
-        if (url == null || url.length() > 4096 || url.indexOf('\\') >= 0) return false;
-        try {
-            URI parsed = new URI(url);
-            String host = parsed.getHost();
-            return "https".equalsIgnoreCase(parsed.getScheme()) && parsed.getRawUserInfo() == null
-                    && (parsed.getPort() == -1 || parsed.getPort() == 443) && host != null
-                    && (host.equalsIgnoreCase("example.org") || host.equalsIgnoreCase("developer.mozilla.org"));
-        } catch (Exception ignored) { return false; }
+    static boolean allows(String url) { return Navigation.allows(url); }
+
+    static boolean supportsBrowsing() { return true; }
+
+    boolean navigate(String address) {
+        if (session == null || !online || !allows(address)) return false;
+        session.getSettings().setAllowJavascript(Navigation.isGoogleSearch(address));
+        session.loadUri(address);
+        return true;
     }
 
     void open(String address) {
@@ -49,7 +48,7 @@ final class PublicBrowser {
                                 @Override public void onPortMessage(Object message, WebExtension.Port sender) {
                                     if (message instanceof JSONObject) {
                                         JSONObject json = (JSONObject) message;
-                                        if ("ready".equals(json.optString("type")) && json.optInt("policy") == 1) {
+                                        if ("ready".equals(json.optString("type")) && json.optInt("policy") == 2) {
                                             activePort = sender;
                                             online = true;
                                             if (foreground != null) foreground.begin();
@@ -85,15 +84,22 @@ final class PublicBrowser {
         LinearLayout container = activity.browserContainer(target);
         view = new GeckoView(activity);
         container.addView(view, new LinearLayout.LayoutParams(-1, 0, 1));
-        session = new GeckoSession(new GeckoSessionSettings.Builder().allowJavascript(false)
+        session = new GeckoSession(new GeckoSessionSettings.Builder().allowJavascript(Navigation.isGoogleSearch(target))
                 .useTrackingProtection(true).suspendMediaWhenInactive(true).build());
         session.setNavigationDelegate(new GeckoSession.NavigationDelegate() {
             @Override public GeckoResult<AllowOrDeny> onLoadRequest(GeckoSession current, LoadRequest request) {
-                boolean allowed = online && allows(request.uri) && request.target != TARGET_WINDOW_NEW;
-                if (!allowed) container.post(() -> {
-                    if (session == current) activity.blocked(request.uri, "This destination is outside the work-site policy.");
+                String destination = Navigation.resultDestination(request.uri);
+                boolean allowed = online && allows(destination);
+                if (allowed && request.uri.equals(destination) && request.target != TARGET_WINDOW_NEW) {
+                    current.getSettings().setAllowJavascript(Navigation.isGoogleSearch(destination));
+                    return GeckoResult.fromValue(AllowOrDeny.ALLOW);
+                }
+                container.post(() -> {
+                    if (session != current) return;
+                    if (allowed && online) navigate(destination);
+                    else activity.blocked(destination, "This destination is outside the work-site policy.");
                 });
-                return GeckoResult.fromValue(allowed ? AllowOrDeny.ALLOW : AllowOrDeny.DENY);
+                return GeckoResult.fromValue(AllowOrDeny.DENY);
             }
             @Override public GeckoResult<AllowOrDeny> onSubframeLoadRequest(GeckoSession current, LoadRequest request) {
                 return GeckoResult.fromValue(AllowOrDeny.DENY);

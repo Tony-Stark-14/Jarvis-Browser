@@ -1,23 +1,21 @@
-# Jarvis 0.1 — Android preview
+# Jarvis 0.2 Android preview
 
-Jarvis 0.1 is the offline-project and link-blocking milestone. Install the signed preview on Android 11 or later. Open Jarvis, choose **Import ZIP**, name the project and select a ZIP with an index.html and bundled assets. To pin it, open the project's options and choose **Add to Home Screen**. ZIP updates keep the project's shortcut and origin. The source contains a small demo under test-fixtures/demo-app.
+Jarvis opens to an address bar. Type a URL to navigate or enter words to search Google. Tap the tab count to open, switch or close tabs. Jarvis remembers the last page in each tab while reloading it when you switch back.
 
-The preview can be selected as Android's default browser and displays a native blocked screen for incoming web links. The preview has no Internet permission. Public GeckoView browsing, Pinterest, Notion and Google Drive are outside this APK. See the Jarvis-Browser repository's ARCHITECTURE.md for the complete plan.
+The Google results page, example.org and MDN Web Docs are allowed in this preview. Result links and redirects still pass through the fixed work-site policy. Disallowed destinations such as YouTube, Reddit and Instagram show a block page. Site restrictions apply within Jarvis.
+
+Use the browser menu to make Jarvis the default browser or choose **Import ZIP**. A ZIP needs an index.html and its bundled assets. Find imported projects under **Offline apps** and use a project's options to pin it or update from ZIP. Try the sample under test-fixtures/demo-app.
+
+Pinterest timers, Notion and Drive are outside this preview.
 
 ## Build
 
-Use JDK 17 or later, Android SDK Platform 36 and Build Tools 36.0.0. Set ANDROID_HOME, JARVIS_KEYSTORE and JARVIS_KEY_ALIAS, then run ./build-apk.sh. The script prompts for the signing password and writes build/direct/Jarvis-0.1-Preview.apk. A future update installed over the preview needs the same signing key. The preview signing key is separate from the source.
+Use JDK 17 or later, Android SDK Platform 37.0, Build Tools 36.0.0 and Gradle 9.3.1. Run gradle :app:assembleBrowserRelease for the GeckoView build. To install alongside a differently signed older APK, add -PsideBySidePreview, then sign the output with your preview key. The original install keeps its local project data.
 
-## Test on Android
+The offline-only APK can also be built directly against SDK Platform 36 with ./build-apk.sh. Set ANDROID_HOME, JARVIS_KEYSTORE and JARVIS_KEY_ALIAS before running it.
 
-1. Import the demo, open it and check that its CSS and JavaScript load.
-2. Tap Add one and reopen the project in airplane mode. Confirm the count persists.
-3. Pin the project and repeat using its launcher shortcut.
-4. Update the project from a ZIP and confirm the shortcut and saved count survive.
-5. Set the default browser and open a YouTube URL from another app. Confirm a native block page and no network access by Jarvis.
+## Verify
 
-## Experimental GeckoView build
+Run node tests/filter-smoke.cjs for the extension policy. Compile Navigation.java and tests/NavigationSmoke.java together and run dev.jarvis.browser.NavigationSmoke for URL and search handling.
 
-The browser Gradle flavor adds a single GeckoView session, an address bar, native navigation rules, a bundled request-blocking extension and a copy-link action. Its fixed example allowlist contains example.org and developer.mozilla.org, with JavaScript disabled. It requires a separate device-level verification pass before daily use. This flavor does not implement Pinterest or provider sign-in.
-
-Build it with JDK 17 or later, Android SDK Platform 37.0, Build Tools 36.0.0 and Gradle 9.3.1 using gradle :app:assembleBrowserDebug. The offline preview uses the direct SDK build command above. Run node tests/filter-smoke.cjs to check the extension policy without GeckoView. This check cannot establish how Android processes the extension, navigation or network requests.
+On Android 11 or later, check that Google results load, an allowed result opens, and a blocked result stays blocked. Switch tabs, then import the offline demo, open it from its shortcut and confirm its counter persists in airplane mode.
