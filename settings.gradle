@@ -1,0 +1,15 @@
+pluginManagement {
+    repositories { maven { url = "https://dl.google.com/dl/android/maven2/" }; mavenCentral(); gradlePluginPortal() }
+}
+dependencyResolutionManagement {
+    repositories {
+        exclusiveContent {
+            forRepository { maven { url = 'https://maven.mozilla.org/maven2/' } }
+            filter { includeGroup 'org.mozilla.geckoview' }
+        }
+        maven { url = "https://dl.google.com/dl/android/maven2/" }
+        mavenCentral()
+    }
+}
+rootProject.name = 'Jarvis'
+include ':app'
