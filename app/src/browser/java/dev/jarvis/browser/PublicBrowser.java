@@ -62,7 +62,7 @@ final class PublicBrowser {
     boolean navigate(String address) {
         if (session == null || !online || !allows(address)) return false;
         lastAttemptedUri = address;
-        session.getSettings().setAllowJavascript(Navigation.isGoogleSearch(address));
+        session.getSettings().setAllowJavascript(true);
         session.loadUri(address);
         return true;
     }
@@ -205,7 +205,7 @@ final class PublicBrowser {
         pending = null;
         lastAttemptedUri = target;
         LinearLayout container = activity.browserContainer(this, target);
-        session = new GeckoSession(new GeckoSessionSettings.Builder().allowJavascript(Navigation.isGoogleSearch(target))
+        session = new GeckoSession(new GeckoSessionSettings.Builder().allowJavascript(true)
                 .useTrackingProtection(true).suspendMediaWhenInactive(true).build());
         session.setNavigationDelegate(new GeckoSession.NavigationDelegate() {
             @Override public GeckoResult<AllowOrDeny> onLoadRequest(GeckoSession current, LoadRequest request) {
@@ -213,7 +213,7 @@ final class PublicBrowser {
                 boolean allowed = online && allows(destination);
                 if (allowed && request.uri.equals(destination) && request.target != TARGET_WINDOW_NEW) {
                     lastAttemptedUri = destination;
-                    current.getSettings().setAllowJavascript(Navigation.isGoogleSearch(destination));
+                    current.getSettings().setAllowJavascript(true);
                     return GeckoResult.fromValue(AllowOrDeny.ALLOW);
                 }
                 activity.runOnUiThread(() -> {
@@ -225,17 +225,18 @@ final class PublicBrowser {
                             if (session != current) return;
                             if (online && allows(resolved)) navigate(resolved);
                             else activity.browserBlocked(PublicBrowser.this, resolved,
-                                    "This destination is outside the work-site policy.");
+                                    "This site is blocked by Jarvis content rules.");
                         });
                     } else {
                         activity.browserBlocked(PublicBrowser.this, destination,
-                                "This destination is outside the work-site policy.");
+                                "This site is blocked by Jarvis content rules.");
                     }
                 });
                 return GeckoResult.fromValue(AllowOrDeny.DENY);
             }
             @Override public GeckoResult<AllowOrDeny> onSubframeLoadRequest(GeckoSession current, LoadRequest request) {
-                return GeckoResult.fromValue(AllowOrDeny.DENY);
+                String destination = Navigation.resultDestination(request.uri);
+                return GeckoResult.fromValue(online && allows(destination) ? AllowOrDeny.ALLOW : AllowOrDeny.DENY);
             }
             @Override public void onCanGoBack(GeckoSession current, boolean allowed) {
                 if (session == current) {
@@ -255,10 +256,10 @@ final class PublicBrowser {
                 String destination = Navigation.resultDestination(location);
                 if (!allows(destination)) {
                     activity.browserBlocked(PublicBrowser.this, destination,
-                            "This destination is outside the work-site policy.");
+                            "This site is blocked by Jarvis content rules.");
                     return;
                 }
-                current.getSettings().setAllowJavascript(Navigation.isGoogleSearch(destination));
+                current.getSettings().setAllowJavascript(true);
                 loadedAnyPage = true;
                 activity.browserLocation(PublicBrowser.this, destination);
             }
@@ -270,7 +271,7 @@ final class PublicBrowser {
                     if (session != current) return;
                     if (!allows(failedUri)) {
                         activity.browserBlocked(PublicBrowser.this, failedUri,
-                                "This destination is outside the work-site policy.");
+                                "This site is blocked by Jarvis content rules.");
                     } else {
                         activity.browserLoadError(PublicBrowser.this, failedUri, describeError(error));
                     }

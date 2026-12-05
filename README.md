@@ -1,8 +1,8 @@
 # Jarvis 0.3 Android preview
 
-Jarvis opens to a centered search field and a rounded address bar. Type a URL to navigate or enter words to search Google. Tap the tab count to open, switch or close tabs. Jarvis remembers the last page in each tab while reloading it when you switch back.
+Jarvis opens to a centered search field and a rounded address bar. Type a URL to navigate or enter words to search Google. Search suggestions appear directly below the active search field. Tap the tab count to open, switch or close tabs; Jarvis keeps live tab sessions, back/forward history, reload, and history controls across tabs.
 
-The browser build requests Google search suggestions as query text is typed and uses recent in-session queries when the service is unavailable. The Google results page, example.org and MDN Web Docs are allowed in this preview. Result links and redirects still pass through the fixed work-site policy. Disallowed destinations such as YouTube, Reddit and Instagram show a block page. Site restrictions apply within Jarvis.
+The browser build requests Google search suggestions as query text is typed and uses recent in-session queries when the service is unavailable. General websites and SafeSearch Google results are allowed, while result links and redirects pass through Jarvis's blocklist rules. Porn/adult sites, YouTube, Facebook, Instagram, and Reddit show a block page while preserving the previous page when going back. Site restrictions apply within Jarvis.
 
 Use the browser menu to make Jarvis the default browser or choose **Import ZIP**. A ZIP needs an index.html and its bundled assets. Find imported projects under **Offline apps** and use a project's options to pin it or update from ZIP. Try the sample under test-fixtures/demo-app.
 

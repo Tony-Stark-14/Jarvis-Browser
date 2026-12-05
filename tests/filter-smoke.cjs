@@ -20,22 +20,45 @@ vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../app/src/browser/asse
 
 assert.equal(ready, 2);
 for (const url of [
-    'http://example.org/',
     'https://youtube.com/',
-    'https://example.org.example.com/',
+    'https://m.youtube.com/watch?v=1',
+    'https://youtu.be/abc',
+    'https://youtube-nocookie.com/embed/abc',
+    'https://facebook.com/',
+    'https://fb.watch/abc',
+    'https://instagram.com/',
+    'https://reddit.com/',
+    'https://pornhub.com/',
+    'https://www.xvideos.com/',
+    'https://xnxx.com/',
+    'https://xhamster.com/',
+    'https://onlyfans.com/',
+    'https://chaturbate.com/',
+    'https://site.xxx/',
+    'https://free-porn.example/',
+    'https://sex.com/',
+    'https://www.google.com/url?q=https://youtube.com',
     'https://test@example.org/',
-    'https://example.org:444/',
-    'wss://example.org/'
+    'http://127.0.0.1/',
+    'http://localhost/',
+    'http://192.168.1.1/'
 ]) {
     assert.equal(inspect({url, type: 'main_frame', method: 'GET'}).cancel, true, url);
 }
-assert.equal(inspect({url: 'https://example.org/', type: 'main_frame', method: 'GET'}).cancel, false);
-assert.equal(inspect({url: 'https://example.org/', type: 'main_frame', method: 'POST'}).cancel, true);
-assert.equal(inspect({url: 'https://example.org/', type: 'script', method: 'GET'}).cancel, true);
+for (const req of [
+    {url: 'https://example.org/', type: 'main_frame', method: 'GET'},
+    {url: 'http://example.org/', type: 'main_frame', method: 'GET'},
+    {url: 'https://www.dhamma.org/en/index', type: 'main_frame', method: 'GET'},
+    {url: 'https://en.wikipedia.org/wiki/Vipassana', type: 'main_frame', method: 'GET'},
+    {url: 'https://sussex.ac.uk/', type: 'main_frame', method: 'GET'},
+    {url: 'https://analytics.google.com/g/collect', type: 'xmlhttprequest', method: 'POST'},
+    {url: 'https://example.org/app.js', type: 'script', method: 'GET'},
+    {url: 'https://cdn.example.net/style.css', type: 'stylesheet', method: 'GET'},
+    {url: 'https://www.google.com/search?q=vipassana', type: 'main_frame', method: 'GET'},
+    {url: 'https://www.google.com/xjs/test.js', type: 'script', method: 'GET'}
+]) {
+    assert.equal(inspect(req).cancel, false, req.url);
+}
+assert.equal(inspect({url: 'https://www.youtube.com/embed/123', type: 'sub_frame', method: 'GET'}).cancel, true);
+assert.equal(inspect({url: 'https://www.pornhub.com/embed/123', type: 'sub_frame', method: 'GET'}).cancel, true);
 console.log('WebExtension request policy passed');
-
-assert.equal(inspect({url: 'https://www.google.com/search?q=android', type: 'main_frame', method: 'GET'}).cancel, false);
-assert.equal(inspect({url: 'https://www.google.com/url?q=https://youtube.com', type: 'main_frame', method: 'GET'}).cancel, true);
-assert.equal(inspect({url: 'https://www.google.com.evil.example/search?q=android', type: 'main_frame', method: 'GET'}).cancel, true);
-assert.equal(inspect({url: 'https://www.google.com/xjs/test.js', type: 'script', method: 'GET'}).cancel, false);
-assert.equal(inspect({url: 'https://tracker.example/script.js', type: 'script', method: 'GET'}).cancel, true);

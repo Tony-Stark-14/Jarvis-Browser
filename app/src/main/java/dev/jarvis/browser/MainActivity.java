@@ -81,11 +81,12 @@ public final class MainActivity extends Activity {
     private Button reloadButton;
     private Button tabsButton;
     private LinearLayout suggestions;
+    private LinearLayout homeSuggestions;
+    private EditText homeSearchField;
     private FrameLayout workspace;
     private LinearLayout webLayer;
     private ScrollView overlayScroll;
     private LinearLayout body;
-    private TextView brandBanner;
     private final Api33Back backDispatcher = new Api33Back();
 
     private static final int BACKGROUND = 0xff131b20;
@@ -289,20 +290,30 @@ public final class MainActivity extends Activity {
         return field;
     }
 
+    private LinearLayout suggestionContainer(EditText field) {
+        return field == homeSearchField && homeSuggestions != null ? homeSuggestions : suggestions;
+    }
+
+    private boolean hasVisibleSuggestions() {
+        return (suggestions != null && suggestions.getVisibility() == View.VISIBLE)
+                || (homeSuggestions != null && homeSuggestions.getVisibility() == View.VISIBLE);
+    }
+
     private void clearSuggestions() {
         if (pendingSuggestions != null) ui.removeCallbacks(pendingSuggestions);
-        if (suggestions != null) {
-            suggestions.removeAllViews();
-            suggestions.setVisibility(View.GONE);
+        for (LinearLayout box : new LinearLayout[]{suggestions, homeSuggestions}) {
+            if (box != null) {
+                box.removeAllViews();
+                box.setVisibility(View.GONE);
+            }
         }
-        if (brandBanner != null) brandBanner.setPadding(0, dp(62), 0, dp(20));
     }
 
     private void suggest(EditText field) {
         clearSuggestions();
         String query = field.getText().toString().trim();
         if (query.length() < 2 || query.length() > 120 || !Navigation.isSearchQuery(query)) return;
-        LinearLayout target = suggestions;
+        LinearLayout target = suggestionContainer(field);
         TabState tab = currentTab();
         PublicBrowser suggester = tab.browser != null ? tab.browser : new PublicBrowser(this);
         pendingSuggestions = () -> {
@@ -312,7 +323,7 @@ public final class MainActivity extends Activity {
             }
             renderSuggestions(field, target, query, local);
             suggester.suggest(query, remote -> {
-                if (isDestroyed() || target != suggestions || !field.hasFocus()
+                if (isDestroyed() || target != suggestionContainer(field) || !field.hasFocus()
                         || !query.equals(field.getText().toString().trim())) return;
                 LinkedHashSet<String> merged = new LinkedHashSet<>(remote);
                 merged.addAll(local);
@@ -323,7 +334,7 @@ public final class MainActivity extends Activity {
     }
 
     private void renderSuggestions(EditText field, LinearLayout target, String query, Iterable<String> choices) {
-        if (target != suggestions || !field.hasFocus() || !query.equals(field.getText().toString().trim())) return;
+        if (target != suggestionContainer(field) || !field.hasFocus() || !query.equals(field.getText().toString().trim())) return;
         target.removeAllViews();
         for (String choice : choices) {
             if (target.getChildCount() == 5) break;
@@ -334,11 +345,7 @@ public final class MainActivity extends Activity {
             item.setAllCaps(false);
             target.addView(item, new LinearLayout.LayoutParams(-1, dp(45)));
         }
-        boolean hasChoices = target.getChildCount() > 0;
-        target.setVisibility(hasChoices ? View.VISIBLE : View.GONE);
-        if (brandBanner != null) {
-            brandBanner.setPadding(0, dp(hasChoices ? 8 : 62), 0, dp(hasChoices ? 8 : 20));
-        }
+        target.setVisibility(target.getChildCount() > 0 ? View.VISIBLE : View.GONE);
         updateBackHandler();
     }
 
@@ -364,8 +371,9 @@ public final class MainActivity extends Activity {
         screen = next;
         if (addressBar != null) addressBar.clearFocus();
         workspace.requestFocus();
+        homeSuggestions = null;
+        homeSearchField = null;
         body.removeAllViews();
-        brandBanner = null;
         if (next == Overlay.NONE) {
             overlayScroll.setVisibility(View.GONE);
             webLayer.setVisibility(View.VISIBLE);
@@ -419,7 +427,7 @@ public final class MainActivity extends Activity {
     }
 
     private boolean canNavigateBack() {
-        if (suggestions != null && suggestions.getVisibility() == View.VISIBLE) return true;
+        if (hasVisibleSuggestions()) return true;
         if (screen != Overlay.NONE && screen != Overlay.HOME) return true;
         TabState tab = currentTab();
         return tab.browser != null && (tab.browser.canGoBack() || tab.browser.hasSession() || tab.address != null);
@@ -443,18 +451,25 @@ public final class MainActivity extends Activity {
         tab.overlayAddress = null;
         tab.overlayReason = null;
         resetOverlay(Overlay.HOME);
-        brandBanner = label("Jarvis", 47, MINT);
-        brandBanner.setGravity(Gravity.CENTER);
-        brandBanner.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        brandBanner.setPadding(0, dp(62), 0, dp(20));
+        TextView brand = label("Jarvis", 47, MINT);
+        brand.setGravity(Gravity.CENTER);
+        brand.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        brand.setPadding(0, dp(44), 0, dp(16));
         if (PublicBrowser.supportsBrowsing()) {
             LinearLayout search = new LinearLayout(this);
             search.setGravity(Gravity.CENTER_VERTICAL);
-            EditText input = searchField("Search Google", true);
-            search.addView(input, new LinearLayout.LayoutParams(0, dp(51), 1));
-            search.addView(tool("→", "Search Google", () -> submit(input)),
+            homeSearchField = searchField("Search Google", true);
+            search.addView(homeSearchField, new LinearLayout.LayoutParams(0, dp(51), 1));
+            search.addView(tool("→", "Search Google", () -> submit(homeSearchField)),
                     new LinearLayout.LayoutParams(dp(44), dp(48)));
             body.addView(search);
+
+            homeSuggestions = new LinearLayout(this);
+            homeSuggestions.setOrientation(LinearLayout.VERTICAL);
+            homeSuggestions.setVisibility(View.GONE);
+            LinearLayout.LayoutParams sugLayout = new LinearLayout.LayoutParams(-1, -2);
+            sugLayout.topMargin = dp(4);
+            body.addView(homeSuggestions, sugLayout);
         }
         LinearLayout shortcuts = new LinearLayout(this);
         shortcuts.setPadding(0, dp(20), 0, 0);
@@ -471,8 +486,8 @@ public final class MainActivity extends Activity {
     private void siteRules() {
         resetOverlay(Overlay.SITE_RULES);
         title("Site rules");
-        label("Google Search and approved work sites only.", 16, INK);
-        label("YouTube, Reddit, Instagram and other unapproved sites are blocked.", 14, 0xffadbdc6);
+        label("General websites and Google Search (SafeSearch) are allowed.", 16, INK);
+        label("Porn/adult sites, YouTube, Facebook, Instagram, and Reddit are blocked.", 14, 0xffadbdc6);
     }
 
     private void showMenu(View anchor) {
@@ -669,12 +684,15 @@ public final class MainActivity extends Activity {
     }
 
     private boolean handleBack() {
-        if (suggestions != null && suggestions.getVisibility() == View.VISIBLE) {
+        if (hasVisibleSuggestions()) {
             clearSuggestions();
             if (addressBar != null && addressBar.hasFocus()) {
                 addressBar.clearFocus();
                 workspace.requestFocus();
                 updateToolbar();
+            } else if (homeSearchField != null && homeSearchField.hasFocus()) {
+                homeSearchField.clearFocus();
+                workspace.requestFocus();
             }
             return true;
         }
@@ -796,13 +814,13 @@ public final class MainActivity extends Activity {
                         if (tab == currentTab()) showAddress(resolved);
                         else tab.address = resolved;
                     } else {
-                        showBlockedScreen(tab, resolved, "This site is outside the work-site policy.");
+                        showBlockedScreen(tab, resolved, "This site is blocked by Jarvis content rules.");
                     }
                 });
                 return;
             }
             showBlockedScreen(tab, address, PublicBrowser.supportsBrowsing()
-                    ? "This site is outside the work-site policy."
+                    ? "This site is blocked by Jarvis content rules."
                     : "Public browsing is closed in this build.");
             return;
         }
@@ -919,14 +937,15 @@ public final class MainActivity extends Activity {
 
     private void recordVisited(String url, String title) {
         if (url == null || !PublicBrowser.allows(url)) return;
-        if (!visitedHistory.isEmpty()) {
-            HistoryEntry latest = visitedHistory.get(visitedHistory.size() - 1);
-            if (url.equals(latest.url)) {
-                if (title != null && !title.isEmpty()) latest.title = title;
-                return;
+        String resolvedTitle = title;
+        for (int i = visitedHistory.size() - 1; i >= 0; i--) {
+            HistoryEntry existing = visitedHistory.get(i);
+            if (url.equals(existing.url)) {
+                if (resolvedTitle == null || resolvedTitle.isEmpty()) resolvedTitle = existing.title;
+                visitedHistory.remove(i);
             }
         }
-        visitedHistory.add(new HistoryEntry(url, title));
+        visitedHistory.add(new HistoryEntry(url, resolvedTitle));
         if (visitedHistory.size() > 100) visitedHistory.remove(0);
     }
 

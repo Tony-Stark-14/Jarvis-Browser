@@ -23,9 +23,27 @@ public final class NavigationSmoke {
                 "https://www.google.com/url?sa=t&url=CAESXwTest&uoh=2")));
         require(!Navigation.isGoogleRedirect("https://www.google.com/search?q=test"));
         require(Navigation.resultDestination(null) == null);
-        for (String blocked : new String[]{"https://youtube.com", "https://reddit.com", "https://www.google.com/url",
-                "https://www.google.com/search/../url", "https://www.google.com.evil.example/search",
-                "https://evil@www.google.com/search", "http://www.google.com/search"}) {
+        for (String allowed : new String[]{
+                "https://dhamma.org/", "https://www.dhamma.org/en/courses/search",
+                "https://en.wikipedia.org/wiki/Vipassan%C4%81", "https://example.org/",
+                "http://example.org/", "https://developer.mozilla.org/en-US/",
+                "https://sussex.ac.uk/", "https://analytics.google.com/",
+                "https://www.google.com/search?q=vipassana"}) {
+            require(Navigation.allows(allowed));
+        }
+        for (String blocked : new String[]{
+                "https://youtube.com", "https://m.youtube.com/watch?v=1", "https://youtu.be/abc",
+                "https://youtube.in/", "https://youtube.com.",
+                "https://facebook.com", "https://m.facebook.com/", "https://fb.com/", "https://fb.watch/",
+                "https://instagram.com", "https://www.instagram.com/explore/", "https://instagr.am/",
+                "https://reddit.com", "https://old.reddit.com/r/android/", "https://redd.it/123",
+                "https://pornhub.com", "https://www.xvideos.com/", "https://xnxx.com/",
+                "https://xhamster.com", "https://redtube.com", "https://onlyfans.com/",
+                "https://chaturbate.com/", "https://example.xxx/", "https://sex.com/",
+                "https://free-porn-videos.example/", "https://xhamster42.com/",
+                "https://www.google.com/url", "https://www.google.com/search/../url",
+                "https://evil@www.google.com/search", "https://localhost/",
+                "http://127.0.0.1:8080/", "http://192.168.1.1/", "javascript:alert(1)"}) {
             require(!Navigation.allows(blocked));
         }
         System.out.println("Search and navigation policy checks passed");
