@@ -12,6 +12,11 @@ final class Navigation {
 
     private Navigation() {}
 
+    static boolean isSearchQuery(String input) {
+        return !input.isEmpty() && !DOMAIN.matcher(input).matches()
+                && !SCHEME.matcher(input).matches() && !input.contains("://");
+    }
+
     static String addressOrSearch(String raw) {
         String input = raw.trim();
         if (input.isEmpty()) return null;
@@ -24,17 +29,39 @@ final class Navigation {
         }
     }
 
+    static boolean isGoogleRedirect(String address) {
+        if (address == null || address.length() > 4096 || address.indexOf('\\') >= 0) return false;
+        try {
+            URI uri = new URI(address);
+            return "https".equalsIgnoreCase(uri.getScheme())
+                    && "www.google.com".equalsIgnoreCase(uri.getHost())
+                    && uri.getPort() == -1
+                    && uri.getRawUserInfo() == null
+                    && "/url".equals(uri.getRawPath())
+                    && uri.getRawQuery() != null;
+        } catch (java.net.URISyntaxException e) {
+            return false;
+        }
+    }
+
     static String resultDestination(String address) {
+        if (address == null) return null;
         try {
             URI uri = new URI(address);
             if (!"https".equals(uri.getScheme()) || !"www.google.com".equals(uri.getHost())
                     || uri.getPort() != -1 || uri.getRawUserInfo() != null
                     || !"/url".equals(uri.getRawPath()) || uri.getRawQuery() == null) return address;
+            String candidate = null;
             for (String parameter : uri.getRawQuery().split("&")) {
                 if (parameter.startsWith("q=") || parameter.startsWith("url=")) {
-                    return URLDecoder.decode(parameter.substring(parameter.indexOf('=') + 1), "UTF-8");
+                    String value = URLDecoder.decode(parameter.substring(parameter.indexOf('=') + 1), "UTF-8");
+                    if (value.indexOf(':') >= 0) {
+                        if (parameter.startsWith("url=")) return value;
+                        if (candidate == null) candidate = value;
+                    }
                 }
             }
+            if (candidate != null) return candidate;
         } catch (java.net.URISyntaxException | IllegalArgumentException | UnsupportedEncodingException ignored) { }
         return address;
     }

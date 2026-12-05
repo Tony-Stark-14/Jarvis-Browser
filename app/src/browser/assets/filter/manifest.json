@@ -1,8 +1,8 @@
 {
   "manifest_version": 2,
   "name": "Jarvis work-site policy",
-  "version": "2.0",
+  "version": "2.1",
   "browser_specific_settings": { "gecko": { "id": "policy@jarvis.invalid" } },
-  "permissions": [ "<all_urls>", "webRequest", "webRequestBlocking", "nativeMessaging" ],
+  "permissions": [ "<all_urls>", "webRequest", "webRequestBlocking", "nativeMessaging", "geckoViewAddons" ],
   "background": { "scripts": [ "policy.js" ] }
 }
