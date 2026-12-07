@@ -48,6 +48,7 @@ for (const url of [
 for (const req of [
     {url: 'https://example.org/', type: 'main_frame', method: 'GET'},
     {url: 'http://example.org/', type: 'main_frame', method: 'GET'},
+    {url: 'https://example.org/?tag[0]=a|b', type: 'main_frame', method: 'GET'},
     {url: 'https://www.dhamma.org/en/index', type: 'main_frame', method: 'GET'},
     {url: 'https://en.wikipedia.org/wiki/Vipassana', type: 'main_frame', method: 'GET'},
     {url: 'https://sussex.ac.uk/', type: 'main_frame', method: 'GET'},

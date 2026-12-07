@@ -1,10 +1,11 @@
 package dev.jarvis.browser;
 
 import java.io.UnsupportedEncodingException;
-import java.net.URI;
 import java.net.URLDecoder;
 import java.net.URLEncoder;
+import java.util.ArrayDeque;
 import java.util.Arrays;
+import java.util.Deque;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
@@ -14,6 +15,24 @@ final class Navigation {
     private static final Pattern SCHEME = Pattern.compile("^[a-zA-Z][a-zA-Z0-9+.-]*:.*", Pattern.DOTALL);
     private static final Pattern DOMAIN = Pattern.compile("^(?:[a-zA-Z0-9-]+\\.)+[a-zA-Z]{2,}(?::[0-9]+)?(?:[/?#].*)?$");
     private static final Pattern IPV4 = Pattern.compile("^(?:[0-9]{1,3}\\.){3}[0-9]{1,3}$");
+
+    private static final class ParsedUrl {
+        final String scheme;
+        final String host;
+        final int port;
+        final String rawPath;
+        final String normalizedPath;
+        final String rawQuery;
+
+        ParsedUrl(String scheme, String host, int port, String rawPath, String normalizedPath, String rawQuery) {
+            this.scheme = scheme;
+            this.host = host;
+            this.port = port;
+            this.rawPath = rawPath;
+            this.normalizedPath = normalizedPath;
+            this.rawQuery = rawQuery;
+        }
+    }
 
     private static final Set<String> BLOCKED_TLDS = new HashSet<>(Arrays.asList(
             "xxx", "porn", "sex", "adult", "sexy"
@@ -100,30 +119,116 @@ final class Navigation {
         }
     }
 
-    static boolean isGoogleRedirect(String address) {
-        if (address == null || address.length() > 4096 || address.indexOf('\\') >= 0) return false;
-        try {
-            URI uri = new URI(address);
-            return "https".equalsIgnoreCase(uri.getScheme())
-                    && "www.google.com".equalsIgnoreCase(uri.getHost())
-                    && uri.getPort() == -1
-                    && uri.getRawUserInfo() == null
-                    && "/url".equals(uri.getRawPath())
-                    && uri.getRawQuery() != null;
-        } catch (java.net.URISyntaxException e) {
-            return false;
+    private static ParsedUrl parseWebUrl(String url) {
+        if (url == null) return null;
+        String trimmed = url.trim();
+        if (trimmed.isEmpty() || trimmed.length() > 8192 || trimmed.indexOf('\\') >= 0) return null;
+        int schemeEnd = trimmed.indexOf("://");
+        if (schemeEnd <= 0) return null;
+        String scheme = trimmed.substring(0, schemeEnd).toLowerCase(Locale.ROOT);
+        if (!"https".equals(scheme) && !"http".equals(scheme)) return null;
+
+        int authStart = schemeEnd + 3;
+        int restStart = trimmed.length();
+        for (int i = authStart; i < trimmed.length(); i++) {
+            char ch = trimmed.charAt(i);
+            if (ch <= 0x1F || ch == 0x7F) return null;
+            if (ch == '/' || ch == '?' || ch == '#') {
+                restStart = i;
+                break;
+            }
         }
+        String authority = trimmed.substring(authStart, restStart);
+        if (authority.isEmpty() || authority.indexOf('@') >= 0) return null;
+        for (int i = 0; i < authority.length(); i++) {
+            if (Character.isWhitespace(authority.charAt(i))) return null;
+        }
+
+        String host;
+        int port = -1;
+        if (authority.startsWith("[")) {
+            int close = authority.indexOf(']');
+            if (close <= 1) return null;
+            host = authority.substring(1, close);
+            if (close + 1 < authority.length()) {
+                if (authority.charAt(close + 1) != ':') return null;
+                port = parsePort(authority.substring(close + 2));
+                if (port <= 0) return null;
+            }
+        } else {
+            int colon = authority.indexOf(':');
+            if (colon >= 0) {
+                if (authority.indexOf(':', colon + 1) >= 0) return null;
+                host = authority.substring(0, colon);
+                port = parsePort(authority.substring(colon + 1));
+                if (port <= 0) return null;
+            } else {
+                host = authority;
+            }
+            if (host.indexOf('[') >= 0 || host.indexOf(']') >= 0) return null;
+        }
+        if (host.isEmpty()) return null;
+
+        String rest = trimmed.substring(restStart);
+        int hash = rest.indexOf('#');
+        String beforeHash = hash >= 0 ? rest.substring(0, hash) : rest;
+        int queryPos = beforeHash.indexOf('?');
+        String rawPath = queryPos >= 0 ? beforeHash.substring(0, queryPos) : beforeHash;
+        String rawQuery = queryPos >= 0 ? beforeHash.substring(queryPos + 1) : null;
+        for (int i = 0; i < beforeHash.length(); i++) {
+            char ch = beforeHash.charAt(i);
+            if (ch <= 0x1F || ch == 0x7F) return null;
+        }
+        if (rawPath.isEmpty()) rawPath = "/";
+        return new ParsedUrl(scheme, host, port, rawPath, normalizePath(rawPath), rawQuery);
+    }
+
+    private static int parsePort(String raw) {
+        if (raw.isEmpty() || raw.length() > 5) return -1;
+        for (int i = 0; i < raw.length(); i++) {
+            if (raw.charAt(i) < '0' || raw.charAt(i) > '9') return -1;
+        }
+        int port = Integer.parseInt(raw);
+        return port >= 1 && port <= 65535 ? port : -1;
+    }
+
+    private static String normalizePath(String path) {
+        Deque<String> segments = new ArrayDeque<>();
+        for (String part : path.split("/", -1)) {
+            if (part.isEmpty() || ".".equals(part)) continue;
+            if ("..".equals(part)) {
+                if (!segments.isEmpty()) segments.removeLast();
+            } else {
+                segments.addLast(part);
+            }
+        }
+        if (segments.isEmpty()) return "/";
+        StringBuilder out = new StringBuilder();
+        for (String seg : segments) out.append('/').append(seg);
+        return out.toString();
+    }
+
+    static boolean isGoogleRedirect(String address) {
+        ParsedUrl uri = parseWebUrl(address);
+        return uri != null
+                && "https".equals(uri.scheme)
+                && "www.google.com".equalsIgnoreCase(uri.host)
+                && uri.port == -1
+                && "/url".equals(uri.normalizedPath)
+                && uri.rawQuery != null;
     }
 
     static String resultDestination(String address) {
         if (address == null) return null;
+        String trimmed = address.trim();
+        ParsedUrl uri = parseWebUrl(trimmed);
+        if (uri == null || !"https".equals(uri.scheme) || !"www.google.com".equalsIgnoreCase(uri.host)
+                || uri.port != -1 || !"/url".equals(uri.normalizedPath) || uri.rawQuery == null) {
+            return trimmed;
+        }
         try {
-            URI uri = new URI(address);
-            if (!"https".equals(uri.getScheme()) || !"www.google.com".equals(uri.getHost())
-                    || uri.getPort() != -1 || uri.getRawUserInfo() != null
-                    || !"/url".equals(uri.getRawPath()) || uri.getRawQuery() == null) return address;
             String candidate = null;
-            for (String parameter : uri.getRawQuery().split("&")) {
+            for (String parameter : uri.rawQuery.split("&")) {
                 if (parameter.startsWith("q=") || parameter.startsWith("url=")) {
                     String value = URLDecoder.decode(parameter.substring(parameter.indexOf('=') + 1), "UTF-8");
                     if (value.indexOf(':') >= 0) {
@@ -133,17 +238,18 @@ final class Navigation {
                 }
             }
             if (candidate != null) return candidate;
-        } catch (java.net.URISyntaxException | IllegalArgumentException | UnsupportedEncodingException ignored) { }
-        return address;
+        } catch (IllegalArgumentException | UnsupportedEncodingException ignored) { }
+        return trimmed;
     }
 
     static boolean isGoogleSearch(String address) {
-        try {
-            URI uri = new URI(address);
-            return "www.google.com".equalsIgnoreCase(uri.getHost()) && "/search".equals(uri.getRawPath());
-        } catch (java.net.URISyntaxException | NullPointerException e) {
-            return false;
-        }
+        ParsedUrl uri = parseWebUrl(address);
+        return uri != null && "www.google.com".equalsIgnoreCase(uri.host) && "/search".equals(uri.normalizedPath);
+    }
+
+    static String hostOf(String address) {
+        ParsedUrl uri = parseWebUrl(address);
+        return uri == null ? null : uri.host;
     }
 
     static boolean isBlockedHost(String rawHost) {
@@ -202,22 +308,14 @@ final class Navigation {
     }
 
     static boolean allows(String url) {
-        if (url == null || url.length() > 4096 || url.indexOf('\\') >= 0) return false;
-        try {
-            URI uri = new URI(url);
-            String scheme = uri.getScheme();
-            String host = uri.getHost();
-            if ((!"https".equalsIgnoreCase(scheme) && !"http".equalsIgnoreCase(scheme))
-                    || uri.getRawUserInfo() != null || host == null) return false;
-            if (isBlockedHost(host)) return false;
-            String normalizedPath = uri.normalize().getRawPath();
-            if (("google.com".equalsIgnoreCase(host) || host.toLowerCase(Locale.ROOT).endsWith(".google.com"))
-                    && ("/url".equals(normalizedPath) || "/url".equals(uri.getRawPath()))) {
-                return false;
-            }
-            return true;
-        } catch (java.net.URISyntaxException e) {
+        ParsedUrl uri = parseWebUrl(url);
+        if (uri == null || isBlockedHost(uri.host)) return false;
+        String lowerHost = uri.host.toLowerCase(Locale.ROOT);
+        while (lowerHost.endsWith(".")) lowerHost = lowerHost.substring(0, lowerHost.length() - 1);
+        if (("google.com".equals(lowerHost) || lowerHost.endsWith(".google.com"))
+                && ("/url".equals(uri.normalizedPath) || "/url".equals(uri.rawPath))) {
             return false;
         }
+        return true;
     }
 }

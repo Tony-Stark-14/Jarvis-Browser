@@ -30,6 +30,7 @@ final class PublicBrowser {
     private static WebExtension.Port activePort;
     private static PublicBrowser foreground;
     private static boolean online;
+    private static boolean filterStarting;
     private final MainActivity activity;
     private GeckoSession session;
     private GeckoView view;
@@ -146,57 +147,72 @@ final class PublicBrowser {
         pending = address;
         lastAttemptedUri = address;
         if (!WAITING.contains(this)) WAITING.add(this);
+        if (!online && !filterStarting) {
+            ensureFilterStarted();
+        }
+        if (online) {
+            WAITING.remove(this);
+            begin();
+        } else {
+            activity.getWindow().getDecorView().postDelayed(() -> {
+                if (pending != null && !online) {
+                    String failed = pending;
+                    WAITING.remove(this);
+                    pending = null;
+                    filterStarting = false;
+                    activity.browserLoadError(this, failed, "The request filter did not start.");
+                }
+            }, 20000);
+        }
+    }
+
+    private void ensureFilterStarted() {
+        filterStarting = true;
         if (runtime == null) {
             runtime = GeckoRuntime.create(activity.getApplicationContext(),
                     new GeckoRuntimeSettings.Builder().remoteDebuggingEnabled(false)
                             .extensionsWebAPIEnabled(false).setLnaBlocking(true)
                             .setLnaEnabled(true).build());
-            runtime.getWebExtensionController().installBuiltIn("resource://android/assets/filter/")
-                    .accept(extension -> extension.setMessageDelegate(new WebExtension.MessageDelegate() {
-                        @Override public void onConnect(WebExtension.Port port) {
-                            port.setDelegate(new WebExtension.PortDelegate() {
-                                @Override public void onPortMessage(Object message, WebExtension.Port sender) {
-                                    if (message instanceof JSONObject) {
-                                        JSONObject json = (JSONObject) message;
-                                        if ("ready".equals(json.optString("type")) && json.optInt("policy") == 2) {
-                                            activePort = sender;
-                                            online = true;
-                                            try {
-                                                sender.postMessage(new JSONObject().put("type", "ack"));
-                                            } catch (org.json.JSONException ignored) {}
-                                            List<PublicBrowser> readyTargets = new ArrayList<>(WAITING);
-                                            WAITING.clear();
-                                            for (PublicBrowser target : readyTargets) target.begin();
-                                        }
+        }
+        runtime.getWebExtensionController().installBuiltIn("resource://android/assets/filter/")
+                .accept(extension -> extension.setMessageDelegate(new WebExtension.MessageDelegate() {
+                    @Override public void onConnect(WebExtension.Port port) {
+                        port.setDelegate(new WebExtension.PortDelegate() {
+                            @Override public void onPortMessage(Object message, WebExtension.Port sender) {
+                                if (message instanceof JSONObject) {
+                                    JSONObject json = (JSONObject) message;
+                                    if ("ready".equals(json.optString("type")) && json.optInt("policy") == 2) {
+                                        activePort = sender;
+                                        online = true;
+                                        filterStarting = false;
+                                        try {
+                                            sender.postMessage(new JSONObject().put("type", "ack"));
+                                        } catch (org.json.JSONException ignored) {}
+                                        List<PublicBrowser> readyTargets = new ArrayList<>(WAITING);
+                                        WAITING.clear();
+                                        for (PublicBrowser target : readyTargets) target.begin();
                                     }
                                 }
-                                @Override public void onDisconnect(WebExtension.Port sender) {
-                                    if (sender == activePort) {
-                                        activePort = null;
-                                        online = false;
-                                        if (foreground != null && foreground.session != null)
-                                            foreground.activity.browserBlocked(foreground, null, "The request filter disconnected.");
-                                    }
+                            }
+                            @Override public void onDisconnect(WebExtension.Port sender) {
+                                if (sender == activePort) {
+                                    activePort = null;
+                                    online = false;
+                                    filterStarting = false;
                                 }
-                            });
-                        }
-                    }, "jarvisPolicy"), error -> {
-                        WAITING.clear();
-                        if (foreground != null)
-                            foreground.activity.browserBlocked(foreground, null, "Could not start the request filter.");
-                    });
-        }
-        if (online) {
-            WAITING.remove(this);
-            begin();
-        }
-        activity.getWindow().getDecorView().postDelayed(() -> {
-            if (pending != null && !online) {
-                WAITING.remove(this);
-                pending = null;
-                activity.browserBlocked(this, null, "The request filter did not start.");
-            }
-        }, 15000);
+                            }
+                        });
+                    }
+                }, "jarvisPolicy"), error -> {
+                    filterStarting = false;
+                    List<PublicBrowser> failedTargets = new ArrayList<>(WAITING);
+                    WAITING.clear();
+                    for (PublicBrowser target : failedTargets) {
+                        String failed = target.pending != null ? target.pending : target.lastAttemptedUri;
+                        target.pending = null;
+                        target.activity.browserLoadError(target, failed, "Could not start the request filter.");
+                    }
+                });
     }
 
     private void begin() {
@@ -324,7 +340,7 @@ final class PublicBrowser {
             @Override public void onCrash(GeckoSession current) {
                 activity.runOnUiThread(() -> {
                     if (session == current)
-                        activity.browserBlocked(PublicBrowser.this, null, "The browser engine stopped.");
+                        activity.browserLoadError(PublicBrowser.this, lastAttemptedUri, "The browser engine stopped.");
                 });
             }
         });
@@ -356,25 +372,29 @@ final class PublicBrowser {
         }
         REDIRECTS.execute(() -> {
             String resolved = address;
-            HttpsURLConnection connection = null;
-            try {
-                connection = (HttpsURLConnection) new URL(address).openConnection();
-                connection.setInstanceFollowRedirects(false);
-                connection.setRequestMethod("GET");
-                connection.setConnectTimeout(4000);
-                connection.setReadTimeout(4000);
-                int code = connection.getResponseCode();
-                if (code >= 300 && code < 400) {
-                    String location = connection.getHeaderField("Location");
-                    if (location != null && !location.trim().isEmpty()) {
-                        String candidate = new URL(new URL(address), location.trim()).toString();
-                        resolved = Navigation.resultDestination(candidate);
+            for (int hop = 0; hop < 3 && Navigation.isGoogleRedirect(resolved); hop++) {
+                HttpsURLConnection connection = null;
+                try {
+                    connection = (HttpsURLConnection) new URL(resolved).openConnection();
+                    connection.setInstanceFollowRedirects(false);
+                    connection.setRequestMethod("GET");
+                    connection.setConnectTimeout(4000);
+                    connection.setReadTimeout(4000);
+                    int code = connection.getResponseCode();
+                    if (code >= 300 && code < 400) {
+                        String location = connection.getHeaderField("Location");
+                        if (location != null && !location.trim().isEmpty()) {
+                            String candidate = new URL(new URL(resolved), location.trim()).toString();
+                            resolved = Navigation.resultDestination(candidate);
+                            continue;
+                        }
                     }
+                    break;
+                } catch (java.io.IOException ignored) {
+                    break;
+                } finally {
+                    if (connection != null) connection.disconnect();
                 }
-            } catch (java.io.IOException ignored) {
-                // Keep original URL so policy blocks unverified targets.
-            } finally {
-                if (connection != null) connection.disconnect();
             }
             final String outcome = resolved;
             activity.runOnUiThread(() -> result.accept(outcome));

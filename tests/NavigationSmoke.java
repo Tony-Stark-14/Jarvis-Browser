@@ -28,9 +28,12 @@ public final class NavigationSmoke {
                 "https://en.wikipedia.org/wiki/Vipassan%C4%81", "https://example.org/",
                 "http://example.org/", "https://developer.mozilla.org/en-US/",
                 "https://sussex.ac.uk/", "https://analytics.google.com/",
+                "https://example.org/?tag[0]=a|b",
+                "https://en.wikipedia.org/wiki/Vipassan\u0101?ref=app&q=hello world",
                 "https://www.google.com/search?q=vipassana"}) {
             require(Navigation.allows(allowed));
         }
+        require("example.org".equals(Navigation.hostOf("https://example.org/?tag[0]=a|b")));
         for (String blocked : new String[]{
                 "https://youtube.com", "https://m.youtube.com/watch?v=1", "https://youtu.be/abc",
                 "https://youtube.in/", "https://youtube.com.",

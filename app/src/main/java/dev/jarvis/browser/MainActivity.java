@@ -25,7 +25,6 @@ import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.*;
 import java.io.IOException;
-import java.net.URI;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -488,6 +487,12 @@ public final class MainActivity extends Activity {
         title("Site rules");
         label("General websites and Google Search (SafeSearch) are allowed.", 16, INK);
         label("Porn/adult sites, YouTube, Facebook, Instagram, and Reddit are blocked.", 14, 0xffadbdc6);
+        String version = "0.3.1";
+        try {
+            PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
+            if (info != null && info.versionName != null) version = info.versionName;
+        } catch (PackageManager.NameNotFoundException ignored) {}
+        label("Version " + version + " (" + getPackageName() + ")", 13, 0xff8ea2ae);
     }
 
     private void showMenu(View anchor) {
@@ -660,13 +665,12 @@ public final class MainActivity extends Activity {
         TabState tab = currentTab();
         if (screen == Overlay.ERROR && tab.overlayAddress != null) {
             String retryUrl = tab.overlayAddress;
-            if (tab.browser != null && tab.browser.hasSession() && PublicBrowser.allows(retryUrl)) {
+            if (tab.browser != null && tab.browser.hasLoadedPage() && PublicBrowser.allows(retryUrl) && tab.browser.navigate(retryUrl)) {
                 tab.pendingAddress = retryUrl;
                 tab.overlay = Overlay.OPENING;
                 tab.overlayAddress = null;
                 tab.overlayReason = null;
                 revealActiveWebTab(tab);
-                if (!tab.browser.navigate(retryUrl)) tab.browser.open(retryUrl);
             } else {
                 showAddress(retryUrl);
             }
@@ -855,12 +859,8 @@ public final class MainActivity extends Activity {
         resetOverlay(Overlay.BLOCKED);
         title("Link blocked");
         label(reason, 16, INK);
-        if (address != null) {
-            try {
-                String host = new URI(address).getHost();
-                if (host != null) label(host, 15, 0xffb9c5d3);
-            } catch (java.net.URISyntaxException ignored) {}
-        }
+        String host = Navigation.hostOf(address);
+        if (host != null) label(host, 15, 0xffb9c5d3);
         button("Back to browsing", this::navigateBack);
     }
 

@@ -2,7 +2,7 @@
     <application android:allowBackup="false" android:usesCleartextTraffic="false"
         android:label="${jarvisLabel}" android:icon="@drawable/jarvis"
         android:theme="@android:style/Theme.Material.NoActionBar">
-        <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTop">
+        <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTask">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>
