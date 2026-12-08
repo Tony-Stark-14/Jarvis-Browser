@@ -3,6 +3,7 @@ package dev.jarvis.browser;
 import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.Context;
 import android.content.Intent;
 import android.view.ViewGroup;
 import android.widget.LinearLayout;
@@ -48,7 +49,20 @@ final class PublicBrowser {
 
     static boolean supportsBrowsing() { return true; }
 
+    static boolean isFilterReady() { return online; }
+
+    static void warmUp(Context context) {
+        if (context == null) return;
+        if (!online && !filterStarting) {
+            ensureFilterStarted(context.getApplicationContext());
+        } else if (runtime != null) {
+            runtime.warmUp();
+        }
+    }
+
     boolean hasSession() { return session != null || pending != null; }
+
+    boolean isSessionOpen() { return session != null && session.isOpen(); }
 
     boolean hasLoadedPage() { return loadedAnyPage; }
 
@@ -82,7 +96,7 @@ final class PublicBrowser {
 
     boolean attach(LinearLayout container) {
         foreground = this;
-        if (session == null || container == null) return false;
+        if (session == null || !session.isOpen() || container == null) return false;
         if (view == null) {
             view = new GeckoView(activity);
             container.addView(view, new LinearLayout.LayoutParams(-1, 0, 1));
@@ -109,13 +123,14 @@ final class PublicBrowser {
         SUGGESTIONS.execute(() -> {
             List<String> choices = new ArrayList<>();
             HttpsURLConnection connection = null;
+            boolean disconnect = false;
             try {
                 String endpoint = "https://suggestqueries.google.com/complete/search?client=firefox&q="
                         + URLEncoder.encode(query, "UTF-8");
                 connection = (HttpsURLConnection) new URL(endpoint).openConnection();
                 connection.setInstanceFollowRedirects(false);
-                connection.setConnectTimeout(2500);
-                connection.setReadTimeout(2500);
+                connection.setConnectTimeout(2000);
+                connection.setReadTimeout(2000);
                 if (connection.getResponseCode() == 200) {
                     try (InputStream input = connection.getInputStream()) {
                         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
@@ -131,11 +146,14 @@ final class PublicBrowser {
                             if (suggestion.length() <= 120 && Navigation.isSearchQuery(suggestion)) choices.add(suggestion);
                         }
                     }
+                } else {
+                    drainQuietly(connection.getErrorStream());
                 }
             } catch (java.io.IOException | org.json.JSONException ignored) {
+                disconnect = true;
                 // Search remains available when autocomplete is unreachable.
             } finally {
-                if (connection != null) connection.disconnect();
+                if (disconnect && connection != null) connection.disconnect();
             }
             activity.runOnUiThread(() -> result.accept(choices));
         });
@@ -148,7 +166,7 @@ final class PublicBrowser {
         lastAttemptedUri = address;
         if (!WAITING.contains(this)) WAITING.add(this);
         if (!online && !filterStarting) {
-            ensureFilterStarted();
+            ensureFilterStarted(activity.getApplicationContext());
         }
         if (online) {
             WAITING.remove(this);
@@ -166,15 +184,36 @@ final class PublicBrowser {
         }
     }
 
-    private void ensureFilterStarted() {
+    private static void ensureFilterStarted(Context appContext) {
         filterStarting = true;
         if (runtime == null) {
-            runtime = GeckoRuntime.create(activity.getApplicationContext(),
-                    new GeckoRuntimeSettings.Builder().remoteDebuggingEnabled(false)
-                            .extensionsWebAPIEnabled(false).setLnaBlocking(true)
-                            .setLnaEnabled(true).build());
+            ContentBlocking.Settings contentBlocking = new ContentBlocking.Settings.Builder()
+                    .cookieBehavior(ContentBlocking.CookieBehavior.ACCEPT_ALL)
+                    .cookieBehaviorPrivateMode(ContentBlocking.CookieBehavior.ACCEPT_ALL)
+                    .cookiePurging(false)
+                    .enhancedTrackingProtectionLevel(ContentBlocking.EtpLevel.NONE)
+                    .antiTracking(ContentBlocking.AntiTracking.NONE)
+                    .bounceTrackingProtectionMode(
+                            ContentBlocking.BounceTrackingProtectionMode.BOUNCE_TRACKING_PROTECTION_MODE_DISABLED)
+                    .queryParameterStrippingEnabled(false)
+                    .safeBrowsing(ContentBlocking.SafeBrowsing.DEFAULT)
+                    .build();
+            GeckoRuntimeSettings settings = new GeckoRuntimeSettings.Builder()
+                    .remoteDebuggingEnabled(false)
+                    .extensionsWebAPIEnabled(false)
+                    .contentBlocking(contentBlocking)
+                    .loginAutofillEnabled(true)
+                    .translationsOfferPopup(false)
+                    .setLnaBlocking(true)
+                    .setLnaEnabled(true)
+                    .build();
+            settings.setFetchPriorityEnabled(true);
+            settings.setParallelMarkingEnabled(true);
+            runtime = GeckoRuntime.create(appContext, settings);
+            runtime.warmUp();
         }
-        runtime.getWebExtensionController().installBuiltIn("resource://android/assets/filter/")
+        runtime.getWebExtensionController()
+                .installBuiltIn("resource://android/assets/filter/")
                 .accept(extension -> extension.setMessageDelegate(new WebExtension.MessageDelegate() {
                     @Override public void onConnect(WebExtension.Port port) {
                         port.setDelegate(new WebExtension.PortDelegate() {
@@ -215,19 +254,77 @@ final class PublicBrowser {
                 });
     }
 
+    private static GeckoSessionSettings defaultSessionSettings() {
+        return new GeckoSessionSettings.Builder()
+                .usePrivateMode(false)
+                .allowJavascript(true)
+                .useTrackingProtection(false)
+                .suspendMediaWhenInactive(true)
+                .build();
+    }
+
+    GeckoSession prepareChildSession(String initialUri) {
+        close();
+        foreground = this;
+        lastAttemptedUri = initialUri;
+        session = new GeckoSession(defaultSessionSettings());
+        configureSession(session);
+        return session;
+    }
+
     private void begin() {
         if (pending == null || !online || !allows(pending)) return;
         String target = pending;
         pending = null;
         lastAttemptedUri = target;
         LinearLayout container = activity.browserContainer(this, target);
-        session = new GeckoSession(new GeckoSessionSettings.Builder().allowJavascript(true)
-                .useTrackingProtection(true).suspendMediaWhenInactive(true).build());
-        session.setNavigationDelegate(new GeckoSession.NavigationDelegate() {
+        session = new GeckoSession(defaultSessionSettings());
+        configureSession(session);
+        session.open(runtime);
+        if (container != null) attach(container);
+        else session.setActive(false);
+        session.loadUri(target);
+    }
+
+    private void configureSession(GeckoSession targetSession) {
+        targetSession.setNavigationDelegate(new GeckoSession.NavigationDelegate() {
             @Override public GeckoResult<AllowOrDeny> onLoadRequest(GeckoSession current, LoadRequest request) {
-                String destination = Navigation.resultDestination(request.uri);
+                if (session != current) return GeckoResult.fromValue(AllowOrDeny.DENY);
+                String rawUri = request.uri;
+                String destination = Navigation.resultDestination(rawUri);
                 boolean allowed = online && allows(destination);
-                if (allowed && request.uri.equals(destination) && request.target != TARGET_WINDOW_NEW) {
+                if (request.target == TARGET_WINDOW_NEW) {
+                    boolean blankPopup = rawUri == null || rawUri.trim().isEmpty()
+                            || "about:blank".equalsIgnoreCase(rawUri.trim());
+                    boolean triggerOk = request.triggerUri == null || allows(request.triggerUri);
+                    if (online && blankPopup && triggerOk) {
+                        return GeckoResult.fromValue(AllowOrDeny.ALLOW);
+                    }
+                    if (allowed && rawUri != null && rawUri.equals(destination)) {
+                        return GeckoResult.fromValue(AllowOrDeny.ALLOW);
+                    }
+                    activity.runOnUiThread(() -> {
+                        if (session != current) return;
+                        if (allowed && online) {
+                            activity.openNewTab(PublicBrowser.this, destination);
+                        } else if (online && Navigation.isGoogleRedirect(destination)) {
+                            resolveGoogleRedirect(destination, resolved -> {
+                                if (session != current) return;
+                                if (online && allows(resolved)) {
+                                    activity.openNewTab(PublicBrowser.this, resolved);
+                                } else {
+                                    activity.browserBlocked(PublicBrowser.this, resolved,
+                                            "This site is blocked by Jarvis content rules.");
+                                }
+                            });
+                        } else {
+                            activity.browserBlocked(PublicBrowser.this, destination,
+                                    "This site is blocked by Jarvis content rules.");
+                        }
+                    });
+                    return GeckoResult.fromValue(AllowOrDeny.DENY);
+                }
+                if (allowed && rawUri != null && rawUri.equals(destination)) {
                     lastAttemptedUri = destination;
                     current.getSettings().setAllowJavascript(true);
                     return GeckoResult.fromValue(AllowOrDeny.ALLOW);
@@ -250,8 +347,41 @@ final class PublicBrowser {
                 });
                 return GeckoResult.fromValue(AllowOrDeny.DENY);
             }
+            @Override public GeckoResult<GeckoSession> onNewSession(GeckoSession current, String uri) {
+                if (session != current || !online || activity.isDestroyed()) {
+                    return GeckoResult.fromValue(null);
+                }
+                String raw = uri == null ? "" : uri.trim();
+                boolean blankPopup = raw.isEmpty() || "about:blank".equalsIgnoreCase(raw);
+                String destination = blankPopup ? null : Navigation.resultDestination(raw);
+                if (!blankPopup && !allows(destination)) {
+                    if (Navigation.isGoogleRedirect(destination)) {
+                        resolveGoogleRedirect(destination, resolved -> {
+                            if (session != current) return;
+                            if (online && allows(resolved)) {
+                                activity.openNewTab(PublicBrowser.this, resolved);
+                            } else {
+                                activity.browserBlocked(PublicBrowser.this, resolved,
+                                        "This site is blocked by Jarvis content rules.");
+                            }
+                        });
+                    } else {
+                        activity.browserBlocked(PublicBrowser.this, destination,
+                                "This site is blocked by Jarvis content rules.");
+                    }
+                    return GeckoResult.fromValue(null);
+                }
+                PublicBrowser child = activity.openChildTab(PublicBrowser.this, destination);
+                if (child == null) return GeckoResult.fromValue(null);
+                return GeckoResult.fromValue(child.prepareChildSession(destination));
+            }
             @Override public GeckoResult<AllowOrDeny> onSubframeLoadRequest(GeckoSession current, LoadRequest request) {
-                String destination = Navigation.resultDestination(request.uri);
+                String raw = request.uri == null ? "" : request.uri.trim();
+                if (online && ("about:blank".equalsIgnoreCase(raw) || "about:srcdoc".equalsIgnoreCase(raw))
+                        && (request.triggerUri == null || allows(request.triggerUri))) {
+                    return GeckoResult.fromValue(AllowOrDeny.ALLOW);
+                }
+                String destination = Navigation.resultDestination(raw);
                 return GeckoResult.fromValue(online && allows(destination) ? AllowOrDeny.ALLOW : AllowOrDeny.DENY);
             }
             @Override public void onCanGoBack(GeckoSession current, boolean allowed) {
@@ -270,6 +400,7 @@ final class PublicBrowser {
                    java.util.List<GeckoSession.PermissionDelegate.ContentPermission> permissions, Boolean gesture) {
                 if (session != current || location == null) return;
                 String destination = Navigation.resultDestination(location);
+                if ("about:blank".equalsIgnoreCase(destination)) return;
                 if (!allows(destination)) {
                     activity.browserBlocked(PublicBrowser.this, destination,
                             "This site is blocked by Jarvis content rules.");
@@ -282,7 +413,7 @@ final class PublicBrowser {
             @Override public GeckoResult<String> onLoadError(GeckoSession current, String uri, WebRequestError error) {
                 if (session != current) return GeckoResult.fromValue(null);
                 String failedUri = uri != null ? Navigation.resultDestination(uri) : lastAttemptedUri;
-                if (failedUri == null || "about:blank".equals(failedUri)) return GeckoResult.fromValue(null);
+                if (failedUri == null || "about:blank".equalsIgnoreCase(failedUri)) return GeckoResult.fromValue(null);
                 activity.runOnUiThread(() -> {
                     if (session != current) return;
                     if (!allows(failedUri)) {
@@ -295,7 +426,7 @@ final class PublicBrowser {
                 return GeckoResult.fromValue(null);
             }
         });
-        session.setHistoryDelegate(new GeckoSession.HistoryDelegate() {
+        targetSession.setHistoryDelegate(new GeckoSession.HistoryDelegate() {
             @Override public void onHistoryStateChange(GeckoSession current, HistoryList list) {
                 if (session != current || list == null) return;
                 historyItems.clear();
@@ -307,11 +438,17 @@ final class PublicBrowser {
                 historyIndex = list.getCurrentIndex();
             }
         });
-        session.setPermissionDelegate(new GeckoSession.PermissionDelegate() {
+        targetSession.setPermissionDelegate(new GeckoSession.PermissionDelegate() {
             @Override public void onAndroidPermissionsRequest(GeckoSession current, String[] permissions, Callback callback) {
                 callback.reject();
             }
             @Override public GeckoResult<Integer> onContentPermissionRequest(GeckoSession current, ContentPermission permission) {
+                if (permission != null && (allows(permission.uri)
+                        || (permission.thirdPartyOrigin != null && allows(permission.thirdPartyOrigin)))
+                        && (permission.permission == GeckoSession.PermissionDelegate.PERMISSION_STORAGE_ACCESS
+                                || permission.permission == GeckoSession.PermissionDelegate.PERMISSION_PERSISTENT_STORAGE)) {
+                    return GeckoResult.fromValue(ContentPermission.VALUE_ALLOW);
+                }
                 return GeckoResult.fromValue(ContentPermission.VALUE_DENY);
             }
             @Override public void onMediaPermissionRequest(GeckoSession current, String uri,
@@ -319,9 +456,18 @@ final class PublicBrowser {
                 callback.reject();
             }
         });
-        session.setContentDelegate(new GeckoSession.ContentDelegate() {
+        targetSession.setContentDelegate(new GeckoSession.ContentDelegate() {
             @Override public void onTitleChange(GeckoSession current, String title) {
                 if (session == current) activity.browserTitle(PublicBrowser.this, title);
+            }
+            @Override public void onCloseRequest(GeckoSession current) {
+                if (session == current) {
+                    activity.runOnUiThread(() -> {
+                        if (session == current && !activity.isDestroyed()) {
+                            activity.closeChildTab(PublicBrowser.this);
+                        }
+                    });
+                }
             }
             @Override public void onContextMenu(GeckoSession current, int x, int y, ContextElement element) {
                 String elementLink = element == null ? null : Navigation.resultDestination(element.linkUri);
@@ -344,10 +490,6 @@ final class PublicBrowser {
                 });
             }
         });
-        session.open(runtime);
-        if (container != null) attach(container);
-        else session.setActive(false);
-        session.loadUri(target);
     }
 
     private void showPageActions(String link) {
@@ -374,31 +516,55 @@ final class PublicBrowser {
             String resolved = address;
             for (int hop = 0; hop < 3 && Navigation.isGoogleRedirect(resolved); hop++) {
                 HttpsURLConnection connection = null;
+                boolean disconnect = false;
                 try {
                     connection = (HttpsURLConnection) new URL(resolved).openConnection();
                     connection.setInstanceFollowRedirects(false);
                     connection.setRequestMethod("GET");
-                    connection.setConnectTimeout(4000);
-                    connection.setReadTimeout(4000);
+                    connection.setConnectTimeout(2500);
+                    connection.setReadTimeout(2500);
                     int code = connection.getResponseCode();
                     if (code >= 300 && code < 400) {
                         String location = connection.getHeaderField("Location");
+                        if (!drainQuietly(connection.getInputStream())) disconnect = true;
                         if (location != null && !location.trim().isEmpty()) {
                             String candidate = new URL(new URL(resolved), location.trim()).toString();
                             resolved = Navigation.resultDestination(candidate);
                             continue;
                         }
+                    } else {
+                        if (!drainQuietly(code >= 400 ? connection.getErrorStream() : connection.getInputStream())) {
+                            disconnect = true;
+                        }
                     }
                     break;
                 } catch (java.io.IOException ignored) {
+                    disconnect = true;
                     break;
                 } finally {
-                    if (connection != null) connection.disconnect();
+                    if (disconnect && connection != null) connection.disconnect();
                 }
             }
             final String outcome = resolved;
             activity.runOnUiThread(() -> result.accept(outcome));
         });
+    }
+
+    private static boolean drainQuietly(InputStream input) {
+        if (input == null) return true;
+        try {
+            byte[] discard = new byte[512];
+            int total = 0;
+            int read;
+            while (total < 4096 && (read = input.read(discard)) != -1) {
+                total += read;
+            }
+            return input.read() == -1;
+        } catch (java.io.IOException ignored) {
+            return false;
+        } finally {
+            try { input.close(); } catch (java.io.IOException ignored) {}
+        }
     }
 
     private static String describeError(WebRequestError error) {

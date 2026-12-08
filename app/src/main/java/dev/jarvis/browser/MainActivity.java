@@ -35,6 +35,7 @@ public final class MainActivity extends Activity {
     private enum Overlay { NONE, HOME, OPENING, BLOCKED, ERROR, TABS, HISTORY, OFFLINE_APPS, SITE_RULES }
 
     private static final class TabState {
+        TabState opener;
         String address;
         String pendingAddress;
         String title;
@@ -120,6 +121,9 @@ public final class MainActivity extends Activity {
         super.onCreate(state);
         projects = new Projects(getFilesDir());
         buildShell();
+        if (PublicBrowser.supportsBrowsing()) {
+            ui.post(() -> PublicBrowser.warmUp(this));
+        }
         if (state != null) {
             updateId = state.getString("update");
             projectTitle = state.getString("title");
@@ -154,7 +158,10 @@ public final class MainActivity extends Activity {
     @Override protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        if (Intent.ACTION_VIEW.equals(intent.getAction())) showAddress(intent.getDataString());
+        if (Intent.ACTION_VIEW.equals(intent.getAction())) {
+            currentTab().opener = null;
+            showAddress(intent.getDataString());
+        }
     }
 
     @Override protected void onResume() {
@@ -329,7 +336,7 @@ public final class MainActivity extends Activity {
                 renderSuggestions(field, target, query, merged);
             });
         };
-        ui.postDelayed(pendingSuggestions, 280);
+        ui.postDelayed(pendingSuggestions, 120);
     }
 
     private void renderSuggestions(EditText field, LinearLayout target, String query, Iterable<String> choices) {
@@ -361,6 +368,7 @@ public final class MainActivity extends Activity {
         field.clearFocus();
         clearSuggestions();
         workspace.requestFocus();
+        currentTab().opener = null;
         showAddress(address);
     }
 
@@ -385,9 +393,11 @@ public final class MainActivity extends Activity {
         updateToolbar();
     }
 
-    private void detachActiveBrowser() {
+    private void detachActiveBrowser() { detachOtherBrowsers(null); }
+
+    private void detachOtherBrowsers(TabState keep) {
         for (TabState tab : tabs) {
-            if (tab.browser != null) tab.browser.detach();
+            if (tab != keep && tab.browser != null) tab.browser.detach();
         }
     }
 
@@ -443,6 +453,7 @@ public final class MainActivity extends Activity {
     private void home() {
         TabState tab = currentTab();
         tab.closeBrowser();
+        tab.opener = null;
         tab.address = null;
         tab.pendingAddress = null;
         tab.title = null;
@@ -487,7 +498,7 @@ public final class MainActivity extends Activity {
         title("Site rules");
         label("General websites and Google Search (SafeSearch) are allowed.", 16, INK);
         label("Porn/adult sites, YouTube, Facebook, Instagram, and Reddit are blocked.", 14, 0xffadbdc6);
-        String version = "0.3.1";
+        String version = "0.3.2";
         try {
             PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
             if (info != null && info.versionName != null) version = info.versionName;
@@ -640,7 +651,7 @@ public final class MainActivity extends Activity {
         tab.overlay = Overlay.NONE;
         tab.overlayAddress = null;
         tab.overlayReason = null;
-        detachActiveBrowser();
+        detachOtherBrowsers(tab);
         tab.browser.attach(webLayer);
         resetOverlay(Overlay.NONE);
     }
@@ -713,6 +724,10 @@ public final class MainActivity extends Activity {
             return true;
         }
         if (tab.browser != null && tab.browser.goBack()) return true;
+        if (tab.opener != null && tabs.contains(tab.opener)) {
+            closeChildTab(tab.browser);
+            return true;
+        }
         if (tab.address != null || (tab.browser != null && tab.browser.hasSession())) {
             home();
             return true;
@@ -828,7 +843,7 @@ public final class MainActivity extends Activity {
                     : "Public browsing is closed in this build.");
             return;
         }
-        detachActiveBrowser();
+        detachOtherBrowsers(tab);
         tab.overlay = Overlay.OPENING;
         tab.overlayAddress = null;
         tab.overlayReason = null;
@@ -838,9 +853,77 @@ public final class MainActivity extends Activity {
             revealActiveWebTab(tab);
             return;
         }
-        resetOverlay(Overlay.OPENING);
-        label("Opening page…", 18, INK);
+        if (!PublicBrowser.isFilterReady()) {
+            resetOverlay(Overlay.OPENING);
+            label("Opening page…", 18, INK);
+        }
         tab.browser.open(address);
+    }
+
+    PublicBrowser openChildTab(PublicBrowser source, String initialUrl) {
+        if (tabs.size() >= 20) {
+            say("Close a tab before opening another.");
+            return null;
+        }
+        TabState parent = findTabByBrowser(source);
+        TabState child = new TabState();
+        child.opener = parent;
+        child.pendingAddress = initialUrl;
+        child.overlay = Overlay.OPENING;
+        child.browser = new PublicBrowser(this);
+        detachActiveBrowser();
+        int insertAt = parent != null ? tabs.indexOf(parent) + 1 : tabs.size();
+        tabs.add(insertAt, child);
+        selected = insertAt;
+        updateToolbar();
+        attachChildWhenReady(child, 0);
+        return child.browser;
+    }
+
+    private void attachChildWhenReady(TabState child, int attempt) {
+        ui.postDelayed(() -> {
+            if (isDestroyed() || child != currentTab() || !tabs.contains(child) || child.browser == null) return;
+            if (child.browser.isSessionOpen()) {
+                revealActiveWebTab(child);
+            } else if (attempt < 25) {
+                attachChildWhenReady(child, attempt + 1);
+            }
+        }, attempt == 0 ? 0 : 25);
+    }
+
+    void openNewTab(PublicBrowser source, String address) {
+        if (tabs.size() >= 20) {
+            showAddress(address);
+            return;
+        }
+        TabState parent = findTabByBrowser(source);
+        TabState child = new TabState();
+        child.opener = parent;
+        detachActiveBrowser();
+        int insertAt = parent != null ? tabs.indexOf(parent) + 1 : tabs.size();
+        tabs.add(insertAt, child);
+        selected = insertAt;
+        showAddress(address);
+    }
+
+    void closeChildTab(PublicBrowser source) {
+        TabState tab = findTabByBrowser(source);
+        if (tab == null) return;
+        TabState opener = tab.opener;
+        int removedIndex = tabs.indexOf(tab);
+        tab.closeBrowser();
+        tabs.remove(tab);
+        for (TabState remaining : tabs) {
+            if (remaining.opener == tab) remaining.opener = opener;
+        }
+        if (tabs.isEmpty()) tabs.add(new TabState());
+        if (opener != null && tabs.contains(opener)) {
+            selected = tabs.indexOf(opener);
+        } else if (removedIndex < selected) {
+            selected--;
+        }
+        selected = Math.max(0, Math.min(selected, tabs.size() - 1));
+        restoreTab();
     }
 
     private TabState findTabByBrowser(PublicBrowser owner) {
@@ -882,7 +965,7 @@ public final class MainActivity extends Activity {
         TabState tab = findTabByBrowser(owner);
         if (tab != null) {
             tab.pendingAddress = address;
-            if (tab == currentTab() && screen == Overlay.OPENING) {
+            if (tab == currentTab() && (screen == Overlay.OPENING || tab.overlay == Overlay.OPENING)) {
                 revealActiveWebTab(tab);
                 return webLayer;
             }
@@ -908,7 +991,8 @@ public final class MainActivity extends Activity {
         if (!address.equals(tab.title)) tab.title = null;
         recordVisited(address, tab.title);
         if (tab == currentTab()) {
-            if (screen == Overlay.OPENING || screen == Overlay.ERROR) {
+            if (tab.overlay == Overlay.OPENING || tab.overlay == Overlay.ERROR
+                    || screen == Overlay.OPENING || screen == Overlay.ERROR) {
                 revealActiveWebTab(tab);
             } else {
                 updateToolbar();

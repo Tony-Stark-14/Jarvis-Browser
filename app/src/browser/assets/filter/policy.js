@@ -57,12 +57,25 @@ const BLOCKED_HOST_SUBSTRINGS = [
     "nsfw", "jerkmate", "sxyprn", "streamate", "flirt4free", "efukt"
 ];
 
+const BLOCKED_HOST_SUBSTRING_RE = new RegExp(BLOCKED_HOST_SUBSTRINGS.join("|"));
+
 const BLOCKED_HOST_TOKENS = new Set([
     "youtube", "sex", "anal", "nude", "nudes", "naked", "milf", "boobs",
     "tits", "pussy", "cock", "dick", "blowjob", "handjob", "camgirl",
     "camgirls", "fetish", "bdsm", "erotica", "ecchi", "camwhores",
     "fap", "jizz", "cum", "adult", "escort", "escorts"
 ]);
+
+const MAX_HOST_CACHE = 512;
+const ALLOWED_HOST_CACHE = new Set();
+const BLOCKED_HOST_CACHE = new Set();
+
+function cacheHost(host, blocked) {
+    const cache = blocked ? BLOCKED_HOST_CACHE : ALLOWED_HOST_CACHE;
+    if (cache.size >= MAX_HOST_CACHE) cache.clear();
+    cache.add(host);
+    return blocked;
+}
 
 function isPrivateOrLoopbackIp(host) {
     if (host.includes(":")) {
@@ -85,28 +98,31 @@ function isBlockedHost(rawHost) {
     if (!host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) {
         return true;
     }
-    if (isPrivateOrLoopbackIp(host)) return true;
+    if (BLOCKED_HOST_CACHE.has(host)) return true;
+    if (ALLOWED_HOST_CACHE.has(host)) return false;
+    if (isPrivateOrLoopbackIp(host)) return cacheHost(host, true);
 
     const labels = host.split(".");
-    if (labels.length > 0 && BLOCKED_TLDS.has(labels[labels.length - 1])) return true;
+    if (labels.length > 0 && BLOCKED_TLDS.has(labels[labels.length - 1])) {
+        return cacheHost(host, true);
+    }
 
     let suffix = host;
     while (suffix) {
-        if (BLOCKED_DOMAINS.has(suffix)) return true;
+        if (BLOCKED_DOMAINS.has(suffix)) return cacheHost(host, true);
         const dot = suffix.indexOf(".");
         if (dot < 0) break;
         suffix = suffix.slice(dot + 1);
     }
 
-    for (const sub of BLOCKED_HOST_SUBSTRINGS) {
-        if (host.includes(sub)) return true;
-    }
+    if (BLOCKED_HOST_SUBSTRING_RE.test(host)) return cacheHost(host, true);
+
     for (const label of labels) {
         for (const token of label.split(/[-_]/)) {
-            if (BLOCKED_HOST_TOKENS.has(token)) return true;
+            if (BLOCKED_HOST_TOKENS.has(token)) return cacheHost(host, true);
         }
     }
-    return false;
+    return cacheHost(host, false);
 }
 
 browser.webRequest.onBeforeRequest.addListener(request => {

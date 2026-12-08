@@ -8,8 +8,11 @@ import java.util.function.Consumer;
 final class PublicBrowser {
     static boolean allows(String address) { return false; }
     static boolean supportsBrowsing() { return false; }
+    static boolean isFilterReady() { return false; }
+    static void warmUp(android.content.Context context) {}
     PublicBrowser(MainActivity activity) {}
     boolean hasSession() { return false; }
+    boolean isSessionOpen() { return false; }
     boolean hasLoadedPage() { return false; }
     boolean canGoBack() { return false; }
     boolean canGoForward() { return false; }
