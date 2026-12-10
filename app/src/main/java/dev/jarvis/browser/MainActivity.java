@@ -1,21 +1,24 @@
 package dev.jarvis.browser;
 
-import android.app.*;
+import android.app.Activity;
 import android.app.role.RoleManager;
-import android.content.*;
-import android.content.pm.*;
+import android.content.Intent;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
+import android.graphics.Insets;
 import android.graphics.Typeface;
+import android.graphics.drawable.ClipDrawable;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
-import android.graphics.drawable.Icon;
-import android.graphics.drawable.StateListDrawable;
-import android.net.Uri;
+import android.graphics.drawable.LayerDrawable;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.Editable;
 import android.text.InputType;
+import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -23,16 +26,26 @@ import android.view.View;
 import android.view.WindowInsets;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
-import android.widget.*;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.PopupWindow;
+import android.widget.ProgressBar;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
 import java.io.IOException;
+import java.io.InputStream;
 import java.util.ArrayList;
-import java.util.LinkedHashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.Map;
+import java.util.Objects;
+import java.util.function.Consumer;
 
 public final class MainActivity extends Activity {
-    private enum Overlay { NONE, HOME, OPENING, BLOCKED, ERROR, TABS, HISTORY, OFFLINE_APPS, SITE_RULES }
+    private enum Overlay { NONE, HOME, OPENING, BLOCKED, ERROR, TABS, HISTORY, BOOKMARKS, DOWNLOADS, SETTINGS }
 
     private static final class TabState {
         TabState opener;
@@ -52,40 +65,31 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private static final class HistoryEntry {
-        final String url;
-        String title;
-
-        HistoryEntry(String url, String title) {
-            this.url = url;
-            this.title = title;
-        }
-    }
-
-    private static final int PICK_PROJECT = 2;
+    private static final int REQ_BROWSER_ROLE = 1;
     private static final int REQ_NOTIFICATIONS = 3;
-    private static final ExecutorService IMPORTS = Executors.newSingleThreadExecutor();
-    private Projects projects;
+
     private BrowserStore store;
     private Downloads downloads;
     private boolean askedNotifications;
     private int activeDownloadCount;
     private final ArrayList<PublicBrowser> deferredClosures = new ArrayList<>();
-    private String updateId;
-    private String projectTitle;
-    private boolean importing;
     private final ArrayList<TabState> tabs = new ArrayList<>();
-    private final ArrayList<HistoryEntry> visitedHistory = new ArrayList<>();
     private int selected;
     private Overlay screen = Overlay.NONE;
-    private final LinkedHashSet<String> recentQueries = new LinkedHashSet<>();
+    private String historyFilterText = "";
     private final Handler ui = new Handler(Looper.getMainLooper());
     private Runnable pendingSuggestions;
+
+    private LinearLayout omniboxPill;
+    private TextView omniboxIcon;
+    private EditText addressBar;
+    private Button clearAddressButton;
     private Button backButton;
     private Button forwardButton;
-    private EditText addressBar;
     private Button reloadButton;
     private Button tabsButton;
+    private ProgressBar progressBar;
+    private BrowserDialogs.FindBarController findBar;
     private LinearLayout suggestions;
     private LinearLayout homeSuggestions;
     private EditText homeSearchField;
@@ -93,20 +97,21 @@ public final class MainActivity extends Activity {
     private LinearLayout webLayer;
     private ScrollView overlayScroll;
     private LinearLayout body;
-    private final Api33Back backDispatcher = new Api33Back();
 
-    private static final int BACKGROUND = 0xff131b20;
-    private static final int SURFACE = 0xff263940;
-    private static final int MINT = 0xff9bd9e5;
-    private static final int INK = 0xffecf1f5;
+    private LinearLayout dlBanner;
+    private TextView dlBannerTitle;
+    private TextView dlBannerSub;
+    private Button dlBannerAction;
+    private BrowserStore.DownloadEntry bannerEntry;
+    private PopupWindow activeMenu;
+    private final Api33Back backDispatcher = new Api33Back();
 
     private final class Api33Back {
         private Object callback;
         private boolean registered;
 
         void sync(boolean enabled) {
-            if (Build.VERSION.SDK_INT < 33) return;
-            if (enabled == registered) return;
+            if (Build.VERSION.SDK_INT < 33 || enabled == registered) return;
             if (enabled) {
                 if (callback == null) {
                     callback = (android.window.OnBackInvokedCallback) MainActivity.this::handleBackAction;
@@ -123,9 +128,89 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private final BrowserOverlays.Host overlayHost = new BrowserOverlays.Host() {
+        @Override public EditText buildHomeSearchField(LinearLayout pill, Button clearBtn) {
+            homeSearchField = createSearchInput("Search Google", true, hasFocus -> {
+                pill.setBackground(BrowserOverlays.roundRect(MainActivity.this,
+                        BrowserOverlays.FIELD_BG, 16,
+                        hasFocus ? BrowserOverlays.MINT : BrowserOverlays.BORDER,
+                        hasFocus ? 2 : 1));
+                clearBtn.setVisibility(hasFocus && homeSearchField.getText().length() > 0
+                        ? View.VISIBLE : View.GONE);
+            }, () -> {
+                if (homeSearchField != null) {
+                    clearBtn.setVisibility(homeSearchField.hasFocus() && homeSearchField.getText().length() > 0
+                            ? View.VISIBLE : View.GONE);
+                }
+            });
+            return homeSearchField;
+        }
+        @Override public void attachHomeSuggestions(LinearLayout box) { homeSuggestions = box; }
+        @Override public void submitHomeQuery() { if (homeSearchField != null) submit(homeSearchField); }
+        @Override public void openUrl(String url) { showAddress(url); }
+        @Override public void openSettings() { showSettings(); }
+        @Override public void openBookmarks() { showBookmarks(); }
+        @Override public void showAddShortcut() { addShortcutFlow(); }
+        @Override public void removeShortcut(BrowserStore.ShortcutEntry shortcut) {
+            if (store.removeShortcut(shortcut.id)) {
+                say("Removed shortcut");
+                if (screen == Overlay.HOME) home();
+                else if (screen == Overlay.BOOKMARKS) showBookmarks();
+            }
+        }
+        @Override public void deleteHistoryEntry(String id, String activeFilter) {
+            historyFilterText = activeFilter == null ? "" : activeFilter;
+            if (store.deleteHistory(id)) showHistory();
+        }
+        @Override public void openClearData() { openClearDataDialog(); }
+        @Override public void openOrInstallDownload(BrowserStore.DownloadEntry entry) {
+            downloads.openOrInstall(MainActivity.this, entry);
+        }
+        @Override public void deleteDownload(BrowserStore.DownloadEntry entry) {
+            downloads.deleteDownload(entry);
+            if (bannerEntry != null && Objects.equals(bannerEntry.id, entry.id)) {
+                hideDownloadBanner();
+            }
+            if (screen == Overlay.DOWNLOADS) showDownloads();
+        }
+        @Override public void newTab() { MainActivity.this.newTab(); }
+        @Override public void closeAllTabs() { MainActivity.this.closeAllTabs(); }
+        @Override public void selectTab(int index) {
+            detachActiveBrowser();
+            selected = index;
+            restoreTab();
+        }
+        @Override public void closeTabAt(int index) { MainActivity.this.closeTabAt(index); }
+        @Override public void finishBookmarksToHome() { navigateBack(); }
+        @Override public void addCurrentBookmark() { toggleCurrentBookmark(); if (screen == Overlay.BOOKMARKS) showBookmarks(); }
+        @Override public void removeBookmark(String idOrUrl) {
+            if (store.removeBookmark(idOrUrl)) showBookmarks();
+        }
+        @Override public void requestDefaultBrowser() { requestBrowserRole(); }
+        @Override public void reloadAfterError() { reloadCurrent(); }
+        @Override public void navigateBack() { MainActivity.this.navigateBack(); }
+    };
+
+    private final BrowserDialogs.MenuHost menuHost = new BrowserDialogs.MenuHost() {
+        @Override public void goBack() { navigateBack(); }
+        @Override public void goForward() { navigateForward(); }
+        @Override public void toggleBookmark() { toggleCurrentBookmark(); }
+        @Override public void downloadCurrent() {
+            String addr = currentPageUrl();
+            if (addr != null) downloadFromContextMenu(addr);
+        }
+        @Override public void shareCurrent() { shareCurrentUrl(); }
+        @Override public void newTab() { MainActivity.this.newTab(); }
+        @Override public void openBookmarks() { showBookmarks(); }
+        @Override public void openDownloads() { showDownloads(); }
+        @Override public void openHistory() { showHistory(); }
+        @Override public void openFindInPage() { openFindBar(); }
+        @Override public void toggleDesktopSite() { MainActivity.this.toggleDesktopSite(); }
+        @Override public void openSettings() { showSettings(); }
+    };
+
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
-        projects = new Projects(getFilesDir());
         store = BrowserStore.openAndroid(getFilesDir());
         downloads = new Downloads(this, store);
         downloads.setListener(this::onDownloadUpdated);
@@ -133,18 +218,7 @@ public final class MainActivity extends Activity {
         if (PublicBrowser.supportsBrowsing()) {
             ui.post(() -> PublicBrowser.warmUp(this));
         }
-        if (state != null) {
-            updateId = state.getString("update");
-            projectTitle = state.getString("title");
-            ArrayList<String> urls = state.getStringArrayList("visitedUrls");
-            ArrayList<String> titles = state.getStringArrayList("visitedTitles");
-            if (urls != null) {
-                for (int i = 0; i < urls.size(); i++) {
-                    String title = titles != null && i < titles.size() ? titles.get(i) : null;
-                    visitedHistory.add(new HistoryEntry(urls.get(i), title));
-                }
-            }
-        }
+
         ArrayList<String> restored = state == null ? null : state.getStringArrayList("tabs");
         if (restored != null && !restored.isEmpty()) {
             for (String url : restored) {
@@ -182,21 +256,16 @@ public final class MainActivity extends Activity {
         updateToolbar();
     }
 
+    @Override protected void onPause() {
+        dismissPopupMenu();
+        super.onPause();
+    }
+
     @Override protected void onSaveInstanceState(Bundle state) {
-        state.putString("update", updateId);
-        state.putString("title", projectTitle);
         ArrayList<String> savedTabs = new ArrayList<>(tabs.size());
         for (TabState tab : tabs) savedTabs.add(tab.address);
         state.putStringArrayList("tabs", savedTabs);
         state.putInt("tab", selected);
-        ArrayList<String> urls = new ArrayList<>(visitedHistory.size());
-        ArrayList<String> titles = new ArrayList<>(visitedHistory.size());
-        for (HistoryEntry entry : visitedHistory) {
-            urls.add(entry.url);
-            titles.add(entry.title);
-        }
-        state.putStringArrayList("visitedUrls", urls);
-        state.putStringArrayList("visitedTitles", titles);
         super.onSaveInstanceState(state);
     }
 
@@ -209,34 +278,105 @@ public final class MainActivity extends Activity {
     private void buildShell() {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(BACKGROUND);
+        root.setBackgroundColor(BrowserOverlays.BG);
         setContentView(root);
         protectInsets(root);
 
+        // Top toolbar (#172127)
         LinearLayout toolbar = new LinearLayout(this);
+        toolbar.setOrientation(LinearLayout.HORIZONTAL);
         toolbar.setGravity(Gravity.CENTER_VERTICAL);
-        toolbar.setPadding(dp(8), dp(5), dp(8), dp(5));
+        toolbar.setBackgroundColor(BrowserOverlays.TOOLBAR_BG);
+        toolbar.setPadding(dp(6), dp(6), dp(6), dp(6));
         root.addView(toolbar);
 
         backButton = tool("⌂", "Home", this::navigateBack);
-        toolbar.addView(backButton, new LinearLayout.LayoutParams(dp(36), dp(48)));
-        forwardButton = tool("›", "Forward", this::navigateForward);
-        toolbar.addView(forwardButton, new LinearLayout.LayoutParams(dp(36), dp(48)));
-        addressBar = searchField("Search or enter address", false);
-        toolbar.addView(addressBar, new LinearLayout.LayoutParams(0, dp(48), 1));
-        reloadButton = tool("↻", "Reload", this::reloadCurrent);
-        toolbar.addView(reloadButton, new LinearLayout.LayoutParams(dp(36), dp(48)));
-        tabsButton = tool("1", "Tabs", this::showTabs);
-        toolbar.addView(tabsButton, new LinearLayout.LayoutParams(dp(38), dp(48)));
-        Button menu = tool("⋮", "Browser menu", null);
-        menu.setOnClickListener(v -> showMenu(menu));
-        toolbar.addView(menu, new LinearLayout.LayoutParams(dp(38), dp(48)));
+        toolbar.addView(backButton, new LinearLayout.LayoutParams(dp(34), dp(42)));
 
+        forwardButton = tool("›", "Forward", this::navigateForward);
+        forwardButton.setVisibility(View.GONE);
+        toolbar.addView(forwardButton, new LinearLayout.LayoutParams(dp(32), dp(42)));
+
+        // Omnibox pill
+        omniboxPill = new LinearLayout(this);
+        omniboxPill.setOrientation(LinearLayout.HORIZONTAL);
+        omniboxPill.setGravity(Gravity.CENTER_VERTICAL);
+        omniboxPill.setBackground(BrowserOverlays.roundRect(this, BrowserOverlays.FIELD_BG, 20, BrowserOverlays.BORDER, 1));
+        omniboxPill.setPadding(dp(10), 0, dp(6), 0);
+
+        omniboxIcon = new TextView(this);
+        omniboxIcon.setText("🔍");
+        omniboxIcon.setTextSize(13);
+        omniboxIcon.setTextColor(BrowserOverlays.MINT);
+        omniboxIcon.setPadding(0, 0, dp(6), 0);
+        omniboxPill.addView(omniboxIcon);
+
+        clearAddressButton = tool("×", "Clear address", () -> {
+            addressBar.setText("");
+            addressBar.requestFocus();
+        });
+        clearAddressButton.setTextSize(14);
+        clearAddressButton.setTextColor(BrowserOverlays.INK);
+        clearAddressButton.setBackground(BrowserOverlays.roundRect(this, 0xff334b55, 11, 0, 0));
+        clearAddressButton.setVisibility(View.GONE);
+
+        addressBar = createSearchInput("Search Google or enter URL", false, hasFocus -> {
+            omniboxPill.setBackground(BrowserOverlays.roundRect(MainActivity.this,
+                    BrowserOverlays.FIELD_BG, 20,
+                    hasFocus ? BrowserOverlays.MINT : BrowserOverlays.BORDER,
+                    hasFocus ? 2 : 1));
+            syncClearAddressVisibility();
+            updateToolbar();
+        }, this::syncClearAddressVisibility);
+        omniboxPill.addView(addressBar, new LinearLayout.LayoutParams(0, dp(38), 1));
+
+        LinearLayout.LayoutParams clrLp = new LinearLayout.LayoutParams(dp(22), dp(22));
+        clrLp.leftMargin = dp(4);
+        omniboxPill.addView(clearAddressButton, clrLp);
+
+        LinearLayout.LayoutParams pillLp = new LinearLayout.LayoutParams(0, dp(40), 1);
+        pillLp.leftMargin = dp(4);
+        pillLp.rightMargin = dp(4);
+        toolbar.addView(omniboxPill, pillLp);
+
+        reloadButton = tool("↻", "Reload", this::onReloadOrStopClicked);
+        toolbar.addView(reloadButton, new LinearLayout.LayoutParams(dp(34), dp(42)));
+
+        tabsButton = tool("1", "Tabs", this::showTabs);
+        tabsButton.setTextSize(11);
+        tabsButton.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        tabsButton.setBackground(buildTabBadgeDrawable());
+        toolbar.addView(tabsButton, new LinearLayout.LayoutParams(dp(34), dp(42)));
+
+        Button menu = tool("⋮", "Browser menu", null);
+        menu.setTextSize(18);
+        menu.setOnClickListener(v -> showMenu(menu));
+        toolbar.addView(menu, new LinearLayout.LayoutParams(dp(34), dp(42)));
+
+        // Thin 2.5dp Chrome-like progress bar directly beneath toolbar
+        progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progressBar.setMax(100);
+        progressBar.setProgressDrawable(buildProgressDrawable());
+        progressBar.setVisibility(View.GONE);
+        root.addView(progressBar, new LinearLayout.LayoutParams(-1, dp(3)));
+
+        // Subtle toolbar bottom divider when progress is hidden
+        View divider = new View(this);
+        divider.setBackgroundColor(BrowserOverlays.DIVIDER);
+        root.addView(divider, new LinearLayout.LayoutParams(-1, 1));
+
+        // Find-in-page bar
+        findBar = new BrowserDialogs.FindBarController(this);
+        root.addView(findBar.view, new LinearLayout.LayoutParams(-1, -2));
+
+        // Toolbar autocomplete suggestions container
         suggestions = new LinearLayout(this);
         suggestions.setOrientation(LinearLayout.VERTICAL);
+        suggestions.setBackgroundColor(0xff18242b);
         suggestions.setVisibility(View.GONE);
         root.addView(suggestions);
 
+        // Main content workspace
         workspace = new FrameLayout(this);
         workspace.setFocusableInTouchMode(true);
         root.addView(workspace, new LinearLayout.LayoutParams(-1, 0, 1));
@@ -250,31 +390,122 @@ public final class MainActivity extends Activity {
         overlayScroll.setFillViewport(true);
         body = new LinearLayout(this);
         body.setOrientation(LinearLayout.VERTICAL);
-        body.setPadding(dp(22), dp(26), dp(22), dp(24));
+        body.setPadding(dp(18), dp(18), dp(18), dp(22));
         overlayScroll.addView(body);
         workspace.addView(overlayScroll, new FrameLayout.LayoutParams(-1, -1));
+
+        // Bottom Chrome-style Download Banner
+        dlBanner = buildDownloadBanner();
+        root.addView(dlBanner, new LinearLayout.LayoutParams(-1, -2));
+
         workspace.requestFocus();
     }
 
-    private EditText searchField(String hint, boolean centerSearch) {
+    private LinearLayout buildDownloadBanner() {
+        LinearLayout banner = new LinearLayout(this);
+        banner.setOrientation(LinearLayout.HORIZONTAL);
+        banner.setGravity(Gravity.CENTER_VERTICAL);
+        banner.setBackground(BrowserOverlays.roundRect(this, 0xff21333b, 0, BrowserOverlays.BORDER, 1));
+        banner.setPadding(dp(14), dp(10), dp(8), dp(10));
+        banner.setVisibility(View.GONE);
+
+        LinearLayout info = new LinearLayout(this);
+        info.setOrientation(LinearLayout.VERTICAL);
+
+        dlBannerTitle = new TextView(this);
+        dlBannerTitle.setTextColor(BrowserOverlays.INK);
+        dlBannerTitle.setTextSize(13);
+        dlBannerTitle.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        dlBannerTitle.setSingleLine(true);
+        dlBannerTitle.setEllipsize(TextUtils.TruncateAt.END);
+        info.addView(dlBannerTitle);
+
+        dlBannerSub = new TextView(this);
+        dlBannerSub.setTextColor(BrowserOverlays.MINT);
+        dlBannerSub.setTextSize(11);
+        dlBannerSub.setSingleLine(true);
+        dlBannerSub.setEllipsize(TextUtils.TruncateAt.END);
+        info.addView(dlBannerSub);
+
+        banner.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
+
+        dlBannerAction = new Button(this);
+        dlBannerAction.setAllCaps(false);
+        dlBannerAction.setTextColor(BrowserOverlays.BG);
+        dlBannerAction.setTextSize(12);
+        dlBannerAction.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        dlBannerAction.setMinHeight(0);
+        dlBannerAction.setMinimumHeight(0);
+        dlBannerAction.setPadding(dp(12), dp(6), dp(12), dp(6));
+        dlBannerAction.setBackground(BrowserOverlays.roundRect(this, BrowserOverlays.MINT, 8, 0, 0));
+        dlBannerAction.setOnClickListener(v -> {
+            BrowserStore.DownloadEntry entry = bannerEntry;
+            hideDownloadBanner();
+            if (entry != null && BrowserStore.DownloadEntry.STATUS_COMPLETED.equals(entry.status)) {
+                downloads.openOrInstall(this, entry);
+            } else {
+                showDownloads();
+            }
+        });
+        LinearLayout.LayoutParams actLp = new LinearLayout.LayoutParams(-2, dp(34));
+        actLp.leftMargin = dp(8);
+        banner.addView(dlBannerAction, actLp);
+
+        Button dismiss = tool("×", "Dismiss download banner", this::hideDownloadBanner);
+        dismiss.setTextColor(BrowserOverlays.MUTED);
+        dismiss.setTextSize(16);
+        banner.addView(dismiss, new LinearLayout.LayoutParams(dp(34), dp(34)));
+        return banner;
+    }
+
+    private void hideDownloadBanner() {
+        if (dlBanner != null) dlBanner.setVisibility(View.GONE);
+    }
+
+    private Drawable buildTabBadgeDrawable() {
+        GradientDrawable box = new GradientDrawable();
+        box.setColor(Color.TRANSPARENT);
+        box.setCornerRadius(dp(4));
+        box.setStroke(dp(2), BrowserOverlays.INK);
+        LayerDrawable layer = new LayerDrawable(new Drawable[]{box});
+        layer.setLayerInset(0, dp(7), dp(11), dp(7), dp(11));
+        return layer;
+    }
+
+    private Drawable buildProgressDrawable() {
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(BrowserOverlays.BG);
+        GradientDrawable fg = new GradientDrawable();
+        fg.setColor(BrowserOverlays.MINT);
+        ClipDrawable clip = new ClipDrawable(fg, Gravity.START, ClipDrawable.HORIZONTAL);
+        LayerDrawable layers = new LayerDrawable(new Drawable[]{bg, clip});
+        layers.setId(0, android.R.id.background);
+        layers.setId(1, android.R.id.progress);
+        return layers;
+    }
+
+    private EditText createSearchInput(
+            String hint,
+            boolean isHomeField,
+            Consumer<Boolean> onFocusExtras,
+            Runnable onTextExtras
+    ) {
         EditText field = new EditText(this);
         field.setSingleLine(true);
-        field.setTextColor(INK);
-        field.setHintTextColor(0xffadbdc6);
-        field.setTextSize(15);
-        field.setPadding(dp(14), 0, dp(14), 0);
-        StateListDrawable background = new StateListDrawable();
-        GradientDrawable focused = shape(SURFACE, 13);
-        focused.setStroke(dp(2), MINT);
-        background.addState(new int[]{android.R.attr.state_focused}, focused);
-        background.addState(new int[]{}, shape(SURFACE, 13));
-        field.setBackground(background);
+        field.setTextColor(BrowserOverlays.INK);
+        field.setHintTextColor(BrowserOverlays.MUTED);
+        field.setTextSize(isHomeField ? 15 : 13);
+        field.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        field.setTextAlignment(View.TEXT_ALIGNMENT_VIEW_START);
+        field.setPadding(isHomeField ? 0 : dp(2), 0, dp(4), 0);
+        field.setBackgroundColor(Color.TRANSPARENT);
         field.setHint(hint);
         field.setContentDescription(hint);
         field.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        field.setSelectAllOnFocus(!centerSearch);
+        field.setSelectAllOnFocus(!isHomeField);
         field.setImeOptions(EditorInfo.IME_ACTION_GO);
         field.setEnabled(PublicBrowser.supportsBrowsing());
+
         field.setOnKeyListener((v, keyCode, event) -> {
             if (keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER) {
                 if (event.getAction() == KeyEvent.ACTION_UP) submit(field);
@@ -293,16 +524,23 @@ public final class MainActivity extends Activity {
         field.setOnFocusChangeListener((v, focusedNow) -> {
             if (focusedNow) suggest(field);
             else clearSuggestions();
-            updateToolbar();
+            if (onFocusExtras != null) onFocusExtras.accept(focusedNow);
         });
         field.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence text, int start, int count, int after) {}
             @Override public void onTextChanged(CharSequence text, int start, int before, int count) {
                 if (field.hasFocus()) suggest(field);
+                if (onTextExtras != null) onTextExtras.run();
             }
             @Override public void afterTextChanged(Editable text) {}
         });
         return field;
+    }
+
+    private void syncClearAddressVisibility() {
+        if (clearAddressButton == null || addressBar == null) return;
+        boolean show = addressBar.hasFocus() && addressBar.getText().length() > 0;
+        clearAddressButton.setVisibility(show ? View.VISIBLE : View.GONE);
     }
 
     private LinearLayout suggestionContainer(EditText field) {
@@ -332,35 +570,59 @@ public final class MainActivity extends Activity {
         TabState tab = currentTab();
         PublicBrowser suggester = tab.browser != null ? tab.browser : new PublicBrowser(this);
         pendingSuggestions = () -> {
-            LinkedHashSet<String> local = new LinkedHashSet<>();
-            for (String previous : recentQueries) {
-                if (previous.regionMatches(true, 0, query, 0, query.length())) local.add(previous);
-            }
-            renderSuggestions(field, target, query, local);
+            List<String> localList = store.matchingQueries(query, 5);
+            LinkedHashMap<String, Boolean> initial = new LinkedHashMap<>();
+            for (String item : localList) initial.put(item, Boolean.TRUE);
+            renderSuggestions(field, target, query, initial);
+
             suggester.suggest(query, remote -> {
                 if (isDestroyed() || target != suggestionContainer(field) || !field.hasFocus()
                         || !query.equals(field.getText().toString().trim())) return;
-                LinkedHashSet<String> merged = new LinkedHashSet<>(remote);
-                merged.addAll(local);
+                LinkedHashMap<String, Boolean> merged = new LinkedHashMap<>(initial);
+                for (String item : remote) {
+                    if (!merged.containsKey(item)) merged.put(item, Boolean.FALSE);
+                }
                 renderSuggestions(field, target, query, merged);
             });
         };
         ui.postDelayed(pendingSuggestions, 120);
     }
 
-    private void renderSuggestions(EditText field, LinearLayout target, String query, Iterable<String> choices) {
-        if (target != suggestionContainer(field) || !field.hasFocus() || !query.equals(field.getText().toString().trim())) return;
+    private void renderSuggestions(EditText field, LinearLayout target, String query, Map<String, Boolean> choices) {
+        if (target != suggestionContainer(field) || !field.hasFocus()
+                || !query.equals(field.getText().toString().trim())) return;
         target.removeAllViews();
-        for (String choice : choices) {
-            if (target.getChildCount() == 5) break;
-            Button item = tool(choice, "Search " + choice, () -> {
+        int count = 0;
+        for (Map.Entry<String, Boolean> entry : choices.entrySet()) {
+            if (count >= 5) break;
+            if (count > 0) {
+                View sep = new View(this);
+                sep.setBackgroundColor(0xff22343d);
+                target.addView(sep, new LinearLayout.LayoutParams(-1, 1));
+            }
+            final String choice = entry.getKey();
+            final boolean isLocal = Boolean.TRUE.equals(entry.getValue());
+            Button item = new Button(this);
+            item.setText((isLocal ? "⏱  " : "🔍  ") + choice);
+            item.setContentDescription("Search " + choice);
+            item.setAllCaps(false);
+            item.setSingleLine(true);
+            item.setEllipsize(TextUtils.TruncateAt.END);
+            item.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            item.setTextAlignment(View.TEXT_ALIGNMENT_VIEW_START);
+            item.setPadding(dp(14), 0, dp(14), 0);
+            item.setMinHeight(dp(48));
+            item.setTextColor(BrowserOverlays.INK);
+            item.setTextSize(14);
+            item.setBackgroundColor(Color.TRANSPARENT);
+            item.setOnClickListener(v -> {
                 field.setText(choice);
                 submit(field);
             });
-            item.setAllCaps(false);
-            target.addView(item, new LinearLayout.LayoutParams(-1, dp(45)));
+            target.addView(item, new LinearLayout.LayoutParams(-1, dp(48)));
+            count++;
         }
-        target.setVisibility(target.getChildCount() > 0 ? View.VISIBLE : View.GONE);
+        target.setVisibility(count > 0 ? View.VISIBLE : View.GONE);
         updateBackHandler();
     }
 
@@ -369,11 +631,9 @@ public final class MainActivity extends Activity {
         String address = Navigation.addressOrSearch(query);
         if (address == null) return;
         if (Navigation.isSearchQuery(query)) {
-            recentQueries.add(query);
-            if (recentQueries.size() > 40) recentQueries.remove(recentQueries.iterator().next());
+            store.recordQuery(query);
         }
-        InputMethodManager keyboard = getSystemService(InputMethodManager.class);
-        if (keyboard != null) keyboard.hideSoftInputFromWindow(field.getWindowToken(), 0);
+        hideKeyboard(field);
         field.clearFocus();
         clearSuggestions();
         workspace.requestFocus();
@@ -381,9 +641,18 @@ public final class MainActivity extends Activity {
         showAddress(address);
     }
 
+    private void hideKeyboard(View focus) {
+        InputMethodManager keyboard = getSystemService(InputMethodManager.class);
+        if (keyboard != null && focus != null) {
+            keyboard.hideSoftInputFromWindow(focus.getWindowToken(), 0);
+        }
+    }
+
     private void resetOverlay(Overlay next) {
+        dismissPopupMenu();
         if (pendingSuggestions != null) ui.removeCallbacks(pendingSuggestions);
         clearSuggestions();
+        if (next != Overlay.NONE && findBar != null) findBar.hide();
         screen = next;
         if (addressBar != null) addressBar.clearFocus();
         workspace.requestFocus();
@@ -402,6 +671,13 @@ public final class MainActivity extends Activity {
         updateToolbar();
     }
 
+    private void dismissPopupMenu() {
+        if (activeMenu != null) {
+            activeMenu.dismiss();
+            activeMenu = null;
+        }
+    }
+
     private void detachActiveBrowser() { detachOtherBrowsers(null); }
 
     private void detachOtherBrowsers(TabState keep) {
@@ -418,18 +694,41 @@ public final class MainActivity extends Activity {
             backButton.setContentDescription(atRootHome ? "Home" : "Back");
         }
         boolean hasBrowser = tab.browser != null && (tab.browser.hasSession() || tab.address != null);
-        boolean canForward = tab.browser != null && screen == Overlay.NONE && tab.browser.canGoForward();
-        if (forwardButton != null) {
-            forwardButton.setVisibility(hasBrowser || screen == Overlay.NONE && tab.address != null ? View.VISIBLE : View.GONE);
-            forwardButton.setEnabled(canForward);
-            forwardButton.setAlpha(canForward ? 1f : 0.35f);
-        }
+        boolean isLoading = tab.browser != null && screen == Overlay.NONE && tab.browser.isLoading();
+        boolean isOpening = screen == Overlay.OPENING;
+
         boolean showReload = (screen == Overlay.NONE && hasBrowser) || screen == Overlay.ERROR;
         if (reloadButton != null) {
             reloadButton.setVisibility(showReload ? View.VISIBLE : View.GONE);
             reloadButton.setEnabled(showReload);
+            reloadButton.setText(isLoading ? "×" : "↻");
+            reloadButton.setContentDescription(isLoading ? "Stop loading" : "Reload");
         }
+
+        if (progressBar != null) {
+            if (isLoading || isOpening) {
+                progressBar.setVisibility(View.VISIBLE);
+                int prog = isOpening ? 15 : Math.max(10, tab.browser.progress());
+                progressBar.setProgress(Math.min(99, prog));
+            } else {
+                progressBar.setProgress(0);
+                progressBar.setVisibility(View.GONE);
+            }
+        }
+
+        if (omniboxIcon != null) {
+            if ((screen == Overlay.NONE || screen == Overlay.OPENING) && addressBar != null && !addressBar.hasFocus()) {
+                boolean secure = tab.browser != null && tab.browser.isSecure();
+                omniboxIcon.setText(secure ? "🔒" : "ⓘ");
+                omniboxIcon.setTextColor(secure ? BrowserOverlays.MINT : BrowserOverlays.MUTED);
+            } else {
+                omniboxIcon.setText("🔍");
+                omniboxIcon.setTextColor(BrowserOverlays.MINT);
+            }
+        }
+
         if (tabsButton != null) tabsButton.setText(String.valueOf(tabs.size()));
+
         if (addressBar != null && !addressBar.hasFocus()) {
             String shown = null;
             if (screen == Overlay.BLOCKED || screen == Overlay.ERROR) {
@@ -437,15 +736,17 @@ public final class MainActivity extends Activity {
             } else if (screen == Overlay.NONE || screen == Overlay.OPENING) {
                 shown = tab.pendingAddress != null ? tab.pendingAddress : tab.address;
             }
-            if (!java.util.Objects.equals(addressBar.getText().toString(), shown == null ? "" : shown)) {
+            if (!Objects.equals(addressBar.getText().toString(), shown == null ? "" : shown)) {
                 addressBar.setText(shown);
             }
+            syncClearAddressVisibility();
         }
         updateBackHandler();
     }
 
     private boolean canNavigateBack() {
         if (hasVisibleSuggestions()) return true;
+        if (findBar != null && findBar.isVisible()) return true;
         if (screen != Overlay.NONE && screen != Overlay.HOME) return true;
         TabState tab = currentTab();
         return tab.browser != null && (tab.browser.canGoBack() || tab.browser.hasSession() || tab.address != null);
@@ -453,10 +754,6 @@ public final class MainActivity extends Activity {
 
     private void updateBackHandler() {
         backDispatcher.sync(canNavigateBack());
-    }
-
-    private void title(String heading) {
-        label(heading, 32, MINT).setTypeface(Typeface.DEFAULT, Typeface.BOLD);
     }
 
     private void home() {
@@ -470,67 +767,132 @@ public final class MainActivity extends Activity {
         tab.overlayAddress = null;
         tab.overlayReason = null;
         resetOverlay(Overlay.HOME);
-        TextView brand = label("Jarvis", 47, MINT);
-        brand.setGravity(Gravity.CENTER);
-        brand.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        brand.setPadding(0, dp(44), 0, dp(16));
-        if (PublicBrowser.supportsBrowsing()) {
-            LinearLayout search = new LinearLayout(this);
-            search.setGravity(Gravity.CENTER_VERTICAL);
-            homeSearchField = searchField("Search Google", true);
-            search.addView(homeSearchField, new LinearLayout.LayoutParams(0, dp(51), 1));
-            search.addView(tool("→", "Search Google", () -> submit(homeSearchField)),
-                    new LinearLayout.LayoutParams(dp(44), dp(48)));
-            body.addView(search);
-
-            homeSuggestions = new LinearLayout(this);
-            homeSuggestions.setOrientation(LinearLayout.VERTICAL);
-            homeSuggestions.setVisibility(View.GONE);
-            LinearLayout.LayoutParams sugLayout = new LinearLayout.LayoutParams(-1, -2);
-            sugLayout.topMargin = dp(4);
-            body.addView(homeSuggestions, sugLayout);
-        }
-        LinearLayout shortcuts = new LinearLayout(this);
-        shortcuts.setPadding(0, dp(20), 0, 0);
-        if (PublicBrowser.supportsBrowsing()) shortcuts.addView(
-                tool("MDN", "MDN Web Docs", () -> showAddress("https://developer.mozilla.org/")),
-                new LinearLayout.LayoutParams(0, dp(60), 1));
-        shortcuts.addView(tool("Offline apps", "Offline apps", this::offlineApps),
-                new LinearLayout.LayoutParams(0, dp(60), 1));
-        shortcuts.addView(tool("Site rules", "Site rules", this::siteRules),
-                new LinearLayout.LayoutParams(0, dp(60), 1));
-        body.addView(shortcuts);
+        BrowserOverlays.renderHome(this, body, store.listShortcuts(), overlayHost);
     }
 
-    private void siteRules() {
-        resetOverlay(Overlay.SITE_RULES);
-        title("Site rules");
-        label("General websites and Google Search (SafeSearch) are allowed.", 16, INK);
-        label("Porn/adult sites, YouTube, Facebook, Instagram, and Reddit are blocked.", 14, 0xffadbdc6);
-        String version = "0.3.2";
+    private void showHistory() {
+        resetOverlay(Overlay.HISTORY);
+        BrowserOverlays.renderHistory(this, body, store.listHistory(), historyFilterText, overlayHost);
+    }
+
+    private void showBookmarks() {
+        resetOverlay(Overlay.BOOKMARKS);
+        String currUrl = currentPageUrl();
+        BrowserOverlays.renderBookmarks(this, body, store.listBookmarks(), store.listShortcuts(),
+                currUrl, currUrl != null && store.isBookmarked(currUrl), overlayHost);
+    }
+
+    private void showDownloads() {
+        hideDownloadBanner();
+        resetOverlay(Overlay.DOWNLOADS);
+        BrowserOverlays.renderDownloads(this, body, store.listDownloads(), overlayHost);
+    }
+
+    private void showTabs() {
+        resetOverlay(Overlay.TABS);
+        ArrayList<BrowserOverlays.TabSummary> list = new ArrayList<>(tabs.size());
+        for (int i = 0; i < tabs.size(); i++) {
+            TabState t = tabs.get(i);
+            list.add(new BrowserOverlays.TabSummary(
+                    tabTitle(t), tabSubUrl(t), i == selected,
+                    t.browser != null && t.browser.isDesktopMode()));
+        }
+        BrowserOverlays.renderTabs(this, body, list, overlayHost);
+    }
+
+    private void showSettings() {
+        resetOverlay(Overlay.SETTINGS);
+        BrowserOverlays.renderSettings(this, body, appVersion(), getPackageName(), overlayHost);
+    }
+
+    private String appVersion() {
         try {
             PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
-            if (info != null && info.versionName != null) version = info.versionName;
+            if (info != null && info.versionName != null) return info.versionName;
         } catch (PackageManager.NameNotFoundException ignored) {}
-        label("Version " + version + " (" + getPackageName() + ")", 13, 0xff8ea2ae);
+        return "0.4.0";
     }
 
     private void showMenu(View anchor) {
-        PopupMenu menu = new PopupMenu(this, anchor);
+        dismissPopupMenu();
         TabState tab = currentTab();
-        menu.getMenu().add("New tab").setOnMenuItemClickListener(item -> { newTab(); return true; });
-        if (tab.browser != null && tab.browser.canGoForward()) {
-            menu.getMenu().add("Forward").setOnMenuItemClickListener(item -> { navigateForward(); return true; });
+        String currUrl = currentPageUrl();
+        boolean hasPage = screen == Overlay.NONE && currUrl != null && PublicBrowser.allows(currUrl);
+        boolean canBack = canNavigateBack();
+        boolean canForward = tab.browser != null && tab.browser.canGoForward();
+        boolean bookmarked = currUrl != null && store.isBookmarked(currUrl);
+        boolean desktop = tab.browser != null && tab.browser.isDesktopMode();
+        activeMenu = BrowserDialogs.showOverflowMenu(
+                this, anchor, canBack, canForward, hasPage, bookmarked, desktop, menuHost);
+    }
+
+    private void openClearDataDialog() {
+        BrowserDialogs.showClearBrowsingDataDialog(this, (clearHist, clearCache, clearCookies) -> {
+            if (clearHist) {
+                store.clearHistory();
+                historyFilterText = "";
+                if (screen == Overlay.HISTORY) showHistory();
+            }
+            if (clearCache || clearCookies) {
+                PublicBrowser.clearBrowsingData(clearCache, clearCookies, () -> {
+                    if (!isDestroyed()) say("Cleared selected browsing data");
+                });
+            } else if (clearHist) {
+                say("Browsing history cleared");
+            }
+        });
+    }
+
+    private void addShortcutFlow() {
+        BrowserDialogs.showAddShortcutDialog(this, (label, url) -> {
+            if (store.addShortcut(label, url) != null) {
+                say("Shortcut added");
+                if (screen == Overlay.HOME) home();
+                else if (screen == Overlay.BOOKMARKS) showBookmarks();
+            } else {
+                say("Could not add blocked shortcut URL");
+            }
+        });
+    }
+
+    private void toggleCurrentBookmark() {
+        TabState tab = currentTab();
+        String url = currentPageUrl();
+        if (url == null || !PublicBrowser.allows(url)) {
+            say("Open a webpage first to bookmark it.");
+            return;
         }
-        if ((screen == Overlay.NONE && tab.browser != null) || screen == Overlay.ERROR) {
-            menu.getMenu().add("Reload").setOnMenuItemClickListener(item -> { reloadCurrent(); return true; });
-        }
-        menu.getMenu().add("History").setOnMenuItemClickListener(item -> { showHistory(); return true; });
-        menu.getMenu().add("Home").setOnMenuItemClickListener(item -> { home(); return true; });
-        menu.getMenu().add("Offline apps").setOnMenuItemClickListener(item -> { offlineApps(); return true; });
-        menu.getMenu().add("Import ZIP").setOnMenuItemClickListener(item -> { choose(null, null); return true; });
-        menu.getMenu().add("Make default browser").setOnMenuItemClickListener(item -> { requestBrowserRole(); return true; });
-        menu.show();
+        boolean added = store.toggleBookmark(url, tab.title);
+        say(added ? "Bookmark saved" : "Bookmark removed");
+    }
+
+    private void shareCurrentUrl() {
+        String url = currentPageUrl();
+        if (url == null) return;
+        Intent share = new Intent(Intent.ACTION_SEND).setType("text/plain")
+                .putExtra(Intent.EXTRA_TEXT, url);
+        startActivity(Intent.createChooser(share, "Share link"));
+    }
+
+    private void openFindBar() {
+        TabState tab = currentTab();
+        if (tab.browser == null || screen != Overlay.NONE) return;
+        findBar.show(new BrowserDialogs.FindDelegate() {
+            @Override public void onFind(String query, int flags, Consumer<int[]> result) {
+                if (tab.browser != null) tab.browser.findInPage(query, flags, result);
+            }
+            @Override public void onClear() {
+                if (tab.browser != null) tab.browser.clearFindInPage();
+            }
+        });
+    }
+
+    private void toggleDesktopSite() {
+        TabState tab = currentTab();
+        if (tab.browser == null || !tab.browser.hasSession()) return;
+        boolean next = !tab.browser.isDesktopMode();
+        tab.browser.setDesktopMode(next);
+        say(next ? "Desktop site on" : "Mobile site on");
     }
 
     private void requestBrowserRole() {
@@ -540,60 +902,13 @@ public final class MainActivity extends Activity {
         } else if (manager.isRoleHeld(RoleManager.ROLE_BROWSER)) {
             say("Jarvis is already the default browser.");
         } else {
-            startActivityForResult(manager.createRequestRoleIntent(RoleManager.ROLE_BROWSER), 1);
+            startActivityForResult(manager.createRequestRoleIntent(RoleManager.ROLE_BROWSER), REQ_BROWSER_ROLE);
         }
     }
 
-    private void offlineApps() {
-        resetOverlay(Overlay.OFFLINE_APPS);
-        title("Offline apps");
-        button("Import ZIP", () -> choose(null, null));
-        java.util.List<Projects.Project> all = projects.list();
-        if (all.isEmpty()) label("Import a ZIP containing index.html and its assets.", 15, 0xffd3d9e8);
-        for (Projects.Project project : all) {
-            button(project.title(), () -> startActivity(projectIntent(project.id())));
-            button("Options for " + project.title(), () -> options(project));
-        }
-    }
-
-    private void showHistory() {
-        resetOverlay(Overlay.HISTORY);
-        title("History");
+    private String currentPageUrl() {
         TabState tab = currentTab();
-        if (tab.browser != null) {
-            List<String[]> sessionEntries = tab.browser.sessionHistory();
-            int currentIdx = tab.browser.historyIndex();
-            if (!sessionEntries.isEmpty()) {
-                label("Current tab", 16, MINT);
-                for (int i = sessionEntries.size() - 1; i >= 0; i--) {
-                    final int targetIndex = i;
-                    String[] pair = sessionEntries.get(i);
-                    String entryLabel = (i == currentIdx ? "• " : "") + formatEntryLabel(pair[1], pair[0]);
-                    button(entryLabel, () -> {
-                        if (tab.browser != null && tab.browser.gotoHistoryIndex(targetIndex)) {
-                            revealActiveWebTab(tab);
-                        }
-                    });
-                }
-            }
-        }
-        if (!visitedHistory.isEmpty()) {
-            label("Visited pages", 16, MINT);
-            for (int i = visitedHistory.size() - 1; i >= 0; i--) {
-                final String url = visitedHistory.get(i).url;
-                final String label = formatEntryLabel(visitedHistory.get(i).title, url);
-                button(label, () -> showAddress(url));
-            }
-        } else if (tab.browser == null || tab.browser.sessionHistory().isEmpty()) {
-            label("No visited pages yet.", 15, 0xffd3d9e8);
-        }
-    }
-
-    private static String formatEntryLabel(String title, String url) {
-        if (title != null && !title.trim().isEmpty() && !title.equals(url)) {
-            return title.trim() + " — " + url;
-        }
-        return url;
+        return tab.address != null ? tab.address : tab.pendingAddress;
     }
 
     private void newTab() {
@@ -604,40 +919,41 @@ public final class MainActivity extends Activity {
         home();
     }
 
-    private void showTabs() {
-        resetOverlay(Overlay.TABS);
-        title("Tabs");
-        button("New tab", this::newTab);
-        for (int index = 0; index < tabs.size(); index++) {
-            final int position = index;
-            TabState tab = tabs.get(index);
-            String name = tabDisplayName(tab);
-            button((index == selected ? "• " : "") + name, () -> {
-                detachActiveBrowser();
-                selected = position;
-                restoreTab();
-            });
-            button("Close tab " + (index + 1), () -> {
-                tabs.get(position).closeBrowser();
-                tabs.remove(position);
-                if (tabs.isEmpty()) tabs.add(new TabState());
-                if (position < selected) selected--;
-                selected = Math.min(selected, tabs.size() - 1);
-                showTabs();
-            });
-        }
+    private void closeAllTabs() {
+        for (TabState tab : tabs) tab.closeBrowser();
+        tabs.clear();
+        tabs.add(new TabState());
+        selected = 0;
+        home();
     }
 
-    private static String tabDisplayName(TabState tab) {
-        if (tab.address != null) return formatEntryLabel(tab.title, tab.address);
+    private void closeTabAt(int position) {
+        if (position < 0 || position >= tabs.size()) return;
+        tabs.get(position).closeBrowser();
+        tabs.remove(position);
+        if (tabs.isEmpty()) tabs.add(new TabState());
+        if (position < selected) selected--;
+        selected = Math.max(0, Math.min(selected, tabs.size() - 1));
+        showTabs();
+    }
+
+    private static String tabTitle(TabState tab) {
+        if (tab.title != null && !tab.title.trim().isEmpty()) return tab.title.trim();
+        if (tab.address != null) {
+            String host = Navigation.hostOf(tab.address);
+            return host != null ? host : tab.address;
+        }
         if (tab.pendingAddress != null) return tab.pendingAddress;
-        if (tab.overlay == Overlay.BLOCKED && tab.overlayAddress != null) {
-            return "Blocked: " + tab.overlayAddress;
-        }
-        if (tab.overlay == Overlay.ERROR && tab.overlayAddress != null) {
-            return "Offline: " + tab.overlayAddress;
-        }
+        if (tab.overlay == Overlay.BLOCKED) return "Blocked";
+        if (tab.overlay == Overlay.ERROR) return "Load error";
         return "New tab";
+    }
+
+    private static String tabSubUrl(TabState tab) {
+        if (tab.address != null) return tab.address;
+        if (tab.pendingAddress != null) return tab.pendingAddress;
+        if (tab.overlayAddress != null) return tab.overlayAddress;
+        return null;
     }
 
     private void restoreTab() {
@@ -681,11 +997,21 @@ public final class MainActivity extends Activity {
         if (tab.browser != null) tab.browser.goForward();
     }
 
+    private void onReloadOrStopClicked() {
+        TabState tab = currentTab();
+        if (screen == Overlay.NONE && tab.browser != null && tab.browser.isLoading()) {
+            tab.browser.stopLoading();
+            return;
+        }
+        reloadCurrent();
+    }
+
     private void reloadCurrent() {
         TabState tab = currentTab();
         if (screen == Overlay.ERROR && tab.overlayAddress != null) {
             String retryUrl = tab.overlayAddress;
-            if (tab.browser != null && tab.browser.hasLoadedPage() && PublicBrowser.allows(retryUrl) && tab.browser.navigate(retryUrl)) {
+            if (tab.browser != null && tab.browser.hasLoadedPage() && PublicBrowser.allows(retryUrl)
+                    && tab.browser.navigate(retryUrl)) {
                 tab.pendingAddress = retryUrl;
                 tab.overlay = Overlay.OPENING;
                 tab.overlayAddress = null;
@@ -708,6 +1034,10 @@ public final class MainActivity extends Activity {
     }
 
     private boolean handleBack() {
+        if (activeMenu != null) {
+            dismissPopupMenu();
+            return true;
+        }
         if (hasVisibleSuggestions()) {
             clearSuggestions();
             if (addressBar != null && addressBar.hasFocus()) {
@@ -718,6 +1048,10 @@ public final class MainActivity extends Activity {
                 homeSearchField.clearFocus();
                 workspace.requestFocus();
             }
+            return true;
+        }
+        if (findBar != null && findBar.isVisible()) {
+            findBar.hide();
             return true;
         }
         TabState tab = currentTab();
@@ -749,80 +1083,6 @@ public final class MainActivity extends Activity {
         if (!handleBack()) super.onBackPressed();
     }
 
-    private Intent projectIntent(String id) {
-        return new Intent(this, ProjectActivity.class).setAction("dev.jarvis.browser.OPEN_PROJECT")
-                .putExtra("projectId", id);
-    }
-
-    private void options(Projects.Project project) {
-        new AlertDialog.Builder(this).setTitle(project.title())
-                .setItems(new String[]{"Add to Home Screen", "Update from ZIP"}, (dialog, choice) -> {
-                    if (choice == 0) pin(project);
-                    else choose(project.id(), project.title());
-                }).show();
-    }
-
-    private void pin(Projects.Project project) {
-        ShortcutManager shortcuts = getSystemService(ShortcutManager.class);
-        if (shortcuts == null || !shortcuts.isRequestPinShortcutSupported()) {
-            say("Your launcher does not support pinned shortcuts.");
-            return;
-        }
-        ShortcutInfo info = new ShortcutInfo.Builder(this, "project-" + project.id())
-                .setShortLabel(project.title()).setIcon(Icon.createWithResource(this, R.drawable.jarvis))
-                .setIntent(projectIntent(project.id())).build();
-        if (!shortcuts.requestPinShortcut(info, null)) say("The launcher declined the shortcut request.");
-    }
-
-    private void choose(String id, String oldTitle) {
-        if (importing) { say("An import is already running."); return; }
-        if (id != null) {
-            pick(id, oldTitle);
-            return;
-        }
-        EditText input = new EditText(this);
-        input.setSingleLine(true);
-        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
-        input.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(48)});
-        input.setHint("Project name");
-        new AlertDialog.Builder(this).setTitle("Name your app").setView(input)
-                .setNegativeButton("Cancel", null).setPositiveButton("Choose ZIP", (dialog, action) -> {
-                    String title = input.getText().toString().trim();
-                    pick(null, title.isEmpty() ? "Offline project" : title);
-                }).show();
-    }
-
-    private void pick(String id, String title) {
-        updateId = id;
-        projectTitle = title;
-        Intent selection = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
-                .setType("*/*");
-        startActivityForResult(selection, PICK_PROJECT);
-    }
-
-    @Override protected void onActivityResult(int code, int result, Intent data) {
-        super.onActivityResult(code, result, data);
-        if (code != PICK_PROJECT || result != RESULT_OK || data == null || data.getData() == null) return;
-        final Uri uri = data.getData();
-        final String id = updateId;
-        final String title = projectTitle == null ? "Offline project" : projectTitle;
-        importing = true;
-        say("Importing…");
-        IMPORTS.execute(() -> {
-            try {
-                projects.install(getContentResolver(), uri, title, id);
-                runOnUiThread(() -> { importing = false; if (!isDestroyed()) { offlineApps(); say("Project ready."); } });
-            } catch (IOException | RuntimeException e) {
-                runOnUiThread(() -> {
-                    importing = false;
-                    if (!isDestroyed()) new AlertDialog.Builder(this).setTitle("Could not import ZIP")
-                            .setMessage(e instanceof IOException ? e.getMessage() : "Could not read the selected file.")
-                            .setPositiveButton("OK", null).show();
-                });
-            }
-        });
-    }
-
     private void showAddress(String rawAddress) {
         String address = Navigation.resultDestination(rawAddress);
         TabState tab = currentTab();
@@ -835,7 +1095,7 @@ public final class MainActivity extends Activity {
                 tab.pendingAddress = address;
                 if (tab.browser == null) tab.browser = new PublicBrowser(this);
                 resetOverlay(Overlay.OPENING);
-                label("Opening page…", 18, INK);
+                showOpeningLabel();
                 tab.browser.resolveGoogleRedirect(address, resolved -> {
                     if (isDestroyed() || !tabs.contains(tab)) return;
                     if (PublicBrowser.allows(resolved)) {
@@ -849,7 +1109,7 @@ public final class MainActivity extends Activity {
             }
             showBlockedScreen(tab, address, PublicBrowser.supportsBrowsing()
                     ? "This site is blocked by Jarvis content rules."
-                    : "Public browsing is closed in this build.");
+                    : "Public browsing is disabled in the offline build.");
             return;
         }
         detachOtherBrowsers(tab);
@@ -864,9 +1124,19 @@ public final class MainActivity extends Activity {
         }
         if (!PublicBrowser.isFilterReady()) {
             resetOverlay(Overlay.OPENING);
-            label("Opening page…", 18, INK);
+            showOpeningLabel();
         }
         tab.browser.open(address);
+    }
+
+    private void showOpeningLabel() {
+        TextView opening = new TextView(this);
+        opening.setText("Opening page…");
+        opening.setTextColor(BrowserOverlays.MUTED);
+        opening.setTextSize(16);
+        opening.setGravity(Gravity.CENTER);
+        opening.setPadding(0, dp(40), 0, dp(40));
+        body.addView(opening);
     }
 
     PublicBrowser openChildTab(PublicBrowser source, String initialUrl) {
@@ -959,11 +1229,7 @@ public final class MainActivity extends Activity {
         tab.pendingAddress = null;
         if (tab != currentTab()) return;
         resetOverlay(Overlay.BLOCKED);
-        title("Link blocked");
-        label(reason, 16, INK);
-        String host = Navigation.hostOf(address);
-        if (host != null) label(host, 15, 0xffb9c5d3);
-        button("Back to browsing", this::navigateBack);
+        BrowserOverlays.renderBlocked(this, body, address, reason, overlayHost);
     }
 
     private void showErrorScreen(TabState tab, String address, String reason) {
@@ -973,11 +1239,8 @@ public final class MainActivity extends Activity {
         tab.pendingAddress = null;
         if (tab != currentTab()) return;
         resetOverlay(Overlay.ERROR);
-        title("Page didn't load");
-        label(reason == null ? "Could not load this page right now." : reason, 16, INK);
-        if (address != null) label(address, 14, 0xffb9c5d3);
-        button("Try again", this::reloadCurrent);
-        button(tab.browser != null && tab.browser.hasLoadedPage() ? "Back to browsing" : "Home", this::navigateBack);
+        boolean canBackToPage = tab.browser != null && tab.browser.hasLoadedPage();
+        BrowserOverlays.renderError(this, body, address, reason, canBackToPage, overlayHost);
     }
 
     LinearLayout browserContainer(PublicBrowser owner, String address) {
@@ -1008,8 +1271,9 @@ public final class MainActivity extends Activity {
         tab.address = address;
         tab.pendingAddress = null;
         if (!address.equals(tab.title)) tab.title = null;
-        recordVisited(address, tab.title);
+        store.recordHistory(address, tab.title);
         if (tab == currentTab()) {
+            if (findBar != null && findBar.isVisible()) findBar.hide();
             if (tab.overlay == Overlay.OPENING || tab.overlay == Overlay.ERROR
                     || screen == Overlay.OPENING || screen == Overlay.ERROR) {
                 revealActiveWebTab(tab);
@@ -1024,13 +1288,7 @@ public final class MainActivity extends Activity {
         if (tab == null || title == null || title.trim().isEmpty()) return;
         tab.title = title.trim();
         if (tab.address != null) {
-            for (int i = visitedHistory.size() - 1; i >= 0; i--) {
-                HistoryEntry entry = visitedHistory.get(i);
-                if (tab.address.equals(entry.url)) {
-                    entry.title = tab.title;
-                    break;
-                }
-            }
+            store.updateHistoryTitle(tab.address, tab.title);
         }
     }
 
@@ -1061,6 +1319,7 @@ public final class MainActivity extends Activity {
             return;
         }
         maybeRequestNotificationPermission();
+        activeDownloadCount++;
         downloads.enqueueUrl(target, null);
     }
 
@@ -1070,20 +1329,20 @@ public final class MainActivity extends Activity {
             String contentDisposition,
             String mimeType,
             long contentLength,
-            java.io.InputStream body
+            InputStream bodyStream
     ) {
         if (!PublicBrowser.allows(uri)) {
-            if (body != null) try { body.close(); } catch (IOException ignored) {}
+            if (bodyStream != null) try { bodyStream.close(); } catch (IOException ignored) {}
             return;
         }
         runOnUiThread(() -> {
             if (isDestroyed()) {
-                if (body != null) try { body.close(); } catch (IOException ignored) {}
+                if (bodyStream != null) try { bodyStream.close(); } catch (IOException ignored) {}
                 return;
             }
             maybeRequestNotificationPermission();
             activeDownloadCount++;
-            downloads.enqueueWebResponse(uri, contentDisposition, mimeType, contentLength, body);
+            downloads.enqueueWebResponse(uri, contentDisposition, mimeType, contentLength, bodyStream);
             TabState tab = findTabByBrowser(owner);
             if (tab != null && tab.opener != null && tab.browser != null && !tab.browser.hasLoadedPage()) {
                 closeChildTab(tab.browser, true);
@@ -1102,16 +1361,41 @@ public final class MainActivity extends Activity {
 
     private void onDownloadUpdated(BrowserStore.DownloadEntry entry) {
         if (entry == null) return;
-        if (BrowserStore.DownloadEntry.STATUS_IN_PROGRESS.equals(entry.status) && entry.downloadedBytes == 0L) {
-            say("Downloading " + entry.filename);
+        bannerEntry = entry;
+        boolean finished = BrowserStore.DownloadEntry.STATUS_COMPLETED.equals(entry.status)
+                || BrowserStore.DownloadEntry.STATUS_FAILED.equals(entry.status);
+        if (finished) {
+            activeDownloadCount = Math.max(0, activeDownloadCount - 1);
+            if (activeDownloadCount == 0) closeDeferredBrowsers();
+        }
+        if (screen == Overlay.DOWNLOADS) {
+            showDownloads();
+        } else {
+            updateDownloadBanner(entry);
+        }
+    }
+
+    private void updateDownloadBanner(BrowserStore.DownloadEntry entry) {
+        if (dlBanner == null) return;
+        dlBanner.setVisibility(View.VISIBLE);
+        if (BrowserStore.DownloadEntry.STATUS_IN_PROGRESS.equals(entry.status)) {
+            dlBannerTitle.setText("Downloading " + entry.filename);
+            if (entry.totalBytes > 0) {
+                long pct = Math.min(100L, Math.max(0L, (entry.downloadedBytes * 100L) / entry.totalBytes));
+                dlBannerSub.setText(pct + "% of " + Downloads.formatSize(entry.totalBytes) + " · Saving to /Downloads");
+            } else {
+                dlBannerSub.setText("Downloading… " + Downloads.formatSize(entry.downloadedBytes) + " · Saving to /Downloads");
+            }
+            dlBannerAction.setText("View");
         } else if (BrowserStore.DownloadEntry.STATUS_COMPLETED.equals(entry.status)) {
-            activeDownloadCount = Math.max(0, activeDownloadCount - 1);
-            if (activeDownloadCount == 0) closeDeferredBrowsers();
-            say("Downloaded " + entry.filename);
-        } else if (BrowserStore.DownloadEntry.STATUS_FAILED.equals(entry.status)) {
-            activeDownloadCount = Math.max(0, activeDownloadCount - 1);
-            if (activeDownloadCount == 0) closeDeferredBrowsers();
-            say("Download failed: " + entry.filename);
+            dlBannerTitle.setText(entry.filename);
+            long sz = entry.downloadedBytes > 0 ? entry.downloadedBytes : entry.totalBytes;
+            dlBannerSub.setText(sz > 0 ? "Downloaded (" + Downloads.formatSize(sz) + ")" : "Download complete");
+            dlBannerAction.setText(Downloads.isApk(entry) ? "Install" : "Open");
+        } else {
+            dlBannerTitle.setText(entry.filename);
+            dlBannerSub.setText("Download failed");
+            dlBannerAction.setText("View");
         }
     }
 
@@ -1123,26 +1407,12 @@ public final class MainActivity extends Activity {
         deferredClosures.clear();
     }
 
-    private void recordVisited(String url, String title) {
-        if (url == null || !PublicBrowser.allows(url)) return;
-        String resolvedTitle = title;
-        for (int i = visitedHistory.size() - 1; i >= 0; i--) {
-            HistoryEntry existing = visitedHistory.get(i);
-            if (url.equals(existing.url)) {
-                if (resolvedTitle == null || resolvedTitle.isEmpty()) resolvedTitle = existing.title;
-                visitedHistory.remove(i);
-            }
-        }
-        visitedHistory.add(new HistoryEntry(url, resolvedTitle));
-        if (visitedHistory.size() > 100) visitedHistory.remove(0);
-    }
-
     String currentBrowserAddress() { return currentTab().address; }
 
     private Button tool(String value, String description, Runnable action) {
         Button view = new Button(this);
         view.setText(value);
-        view.setTextColor(INK);
+        view.setTextColor(BrowserOverlays.INK);
         view.setContentDescription(description);
         view.setMinWidth(0);
         view.setMinimumWidth(0);
@@ -1152,17 +1422,10 @@ public final class MainActivity extends Activity {
         return view;
     }
 
-    private GradientDrawable shape(int color, int radius) {
-        GradientDrawable drawable = new GradientDrawable();
-        drawable.setColor(color);
-        drawable.setCornerRadius(dp(radius));
-        return drawable;
-    }
-
-    static void protectInsets(android.view.View container) {
-        if (android.os.Build.VERSION.SDK_INT < 35) return;
+    static void protectInsets(View container) {
+        if (Build.VERSION.SDK_INT < 35) return;
         container.setOnApplyWindowInsetsListener((view, insets) -> {
-            android.graphics.Insets bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+            Insets bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
             view.setPadding(bars.left, bars.top, bars.right, bars.bottom);
             return insets;
         });
@@ -1170,6 +1433,7 @@ public final class MainActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        dismissPopupMenu();
         backDispatcher.sync(false);
         clearSuggestions();
         closeDeferredBrowsers();
@@ -1178,29 +1442,6 @@ public final class MainActivity extends Activity {
         super.onDestroy();
     }
 
-    private TextView label(String text, int size, int color) {
-        TextView label = new TextView(this);
-        label.setText(text);
-        label.setTextColor(color);
-        label.setTextSize(size);
-        label.setPadding(0, dp(8), 0, dp(8));
-        body.addView(label);
-        return label;
-    }
-
-    private void button(String text, Runnable action) {
-        Button button = new Button(this);
-        button.setAllCaps(false);
-        button.setText(text);
-        button.setTextColor(INK);
-        button.setBackground(shape(SURFACE, 12));
-        button.setPadding(dp(12), dp(10), dp(12), dp(10));
-        button.setOnClickListener(v -> action.run());
-        LinearLayout.LayoutParams layout = new LinearLayout.LayoutParams(-1, -2);
-        layout.topMargin = dp(8);
-        body.addView(button, layout);
-    }
-
-    private int dp(int value) { return Math.round(value * getResources().getDisplayMetrics().density); }
+    private int dp(int value) { return BrowserOverlays.dp(this, value); }
     private void say(String text) { Toast.makeText(this, text, Toast.LENGTH_SHORT).show(); }
 }
