@@ -63,8 +63,14 @@ public final class MainActivity extends Activity {
     }
 
     private static final int PICK_PROJECT = 2;
+    private static final int REQ_NOTIFICATIONS = 3;
     private static final ExecutorService IMPORTS = Executors.newSingleThreadExecutor();
     private Projects projects;
+    private BrowserStore store;
+    private Downloads downloads;
+    private boolean askedNotifications;
+    private int activeDownloadCount;
+    private final ArrayList<PublicBrowser> deferredClosures = new ArrayList<>();
     private String updateId;
     private String projectTitle;
     private boolean importing;
@@ -120,6 +126,9 @@ public final class MainActivity extends Activity {
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         projects = new Projects(getFilesDir());
+        store = BrowserStore.openAndroid(getFilesDir());
+        downloads = new Downloads(this, store);
+        downloads.setListener(this::onDownloadUpdated);
         buildShell();
         if (PublicBrowser.supportsBrowsing()) {
             ui.post(() -> PublicBrowser.warmUp(this));
@@ -907,11 +916,21 @@ public final class MainActivity extends Activity {
     }
 
     void closeChildTab(PublicBrowser source) {
+        closeChildTab(source, false);
+    }
+
+    private void closeChildTab(PublicBrowser source, boolean deferBrowserClose) {
         TabState tab = findTabByBrowser(source);
         if (tab == null) return;
         TabState opener = tab.opener;
         int removedIndex = tabs.indexOf(tab);
-        tab.closeBrowser();
+        if (deferBrowserClose && tab.browser != null) {
+            tab.browser.detach();
+            deferredClosures.add(tab.browser);
+            tab.browser = null;
+        } else {
+            tab.closeBrowser();
+        }
         tabs.remove(tab);
         for (TabState remaining : tabs) {
             if (remaining.opener == tab) remaining.opener = opener;
@@ -1019,6 +1038,65 @@ public final class MainActivity extends Activity {
         if (findTabByBrowser(owner) == currentTab()) updateToolbar();
     }
 
+    void handleExternalDownload(
+            PublicBrowser owner,
+            String uri,
+            String contentDisposition,
+            String mimeType,
+            long contentLength,
+            java.io.InputStream body
+    ) {
+        if (!PublicBrowser.allows(uri)) {
+            if (body != null) try { body.close(); } catch (IOException ignored) {}
+            return;
+        }
+        runOnUiThread(() -> {
+            if (isDestroyed()) {
+                if (body != null) try { body.close(); } catch (IOException ignored) {}
+                return;
+            }
+            maybeRequestNotificationPermission();
+            activeDownloadCount++;
+            downloads.enqueueWebResponse(uri, contentDisposition, mimeType, contentLength, body);
+            TabState tab = findTabByBrowser(owner);
+            if (tab != null && tab.opener != null && tab.browser != null && !tab.browser.hasLoadedPage()) {
+                closeChildTab(tab.browser, true);
+            }
+        });
+    }
+
+    private void maybeRequestNotificationPermission() {
+        if (askedNotifications || Build.VERSION.SDK_INT < 33) return;
+        if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
+            askedNotifications = true;
+            requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIFICATIONS);
+        }
+    }
+
+    private void onDownloadUpdated(BrowserStore.DownloadEntry entry) {
+        if (entry == null) return;
+        if (BrowserStore.DownloadEntry.STATUS_IN_PROGRESS.equals(entry.status) && entry.downloadedBytes == 0L) {
+            say("Downloading " + entry.filename);
+        } else if (BrowserStore.DownloadEntry.STATUS_COMPLETED.equals(entry.status)) {
+            activeDownloadCount = Math.max(0, activeDownloadCount - 1);
+            if (activeDownloadCount == 0) closeDeferredBrowsers();
+            say("Downloaded " + entry.filename);
+        } else if (BrowserStore.DownloadEntry.STATUS_FAILED.equals(entry.status)) {
+            activeDownloadCount = Math.max(0, activeDownloadCount - 1);
+            if (activeDownloadCount == 0) closeDeferredBrowsers();
+            say("Download failed: " + entry.filename);
+        }
+    }
+
+    private void closeDeferredBrowsers() {
+        if (deferredClosures.isEmpty()) return;
+        for (PublicBrowser orphan : new ArrayList<>(deferredClosures)) {
+            orphan.close();
+        }
+        deferredClosures.clear();
+    }
+
     private void recordVisited(String url, String title) {
         if (url == null || !PublicBrowser.allows(url)) return;
         String resolvedTitle = title;
@@ -1068,7 +1146,9 @@ public final class MainActivity extends Activity {
     @Override protected void onDestroy() {
         backDispatcher.sync(false);
         clearSuggestions();
+        closeDeferredBrowsers();
         for (TabState tab : tabs) tab.closeBrowser();
+        if (store != null) store.flush();
         super.onDestroy();
     }
 

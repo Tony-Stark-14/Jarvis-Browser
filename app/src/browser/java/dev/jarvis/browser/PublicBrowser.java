@@ -483,6 +483,30 @@ final class PublicBrowser {
                     if (allows(currentAddress)) showPageActions(currentAddress);
                 }
             }
+            @Override public void onExternalResponse(GeckoSession current, WebResponse response) {
+                if (session != current || response == null) {
+                    closeResponseQuietly(response);
+                    return;
+                }
+                String destination = Navigation.resultDestination(response.uri);
+                if (!online || !allows(destination)) {
+                    closeResponseQuietly(response);
+                    activity.runOnUiThread(() -> {
+                        if (session == current && !activity.isDestroyed()) {
+                            activity.browserBlocked(PublicBrowser.this, destination,
+                                    "This site is blocked by Jarvis content rules.");
+                        }
+                    });
+                    return;
+                }
+                response.setReadTimeoutMillis(30000L);
+                String disp = DownloadFilenames.headerIgnoreCase(response.headers, "Content-Disposition");
+                String mime = DownloadFilenames.headerIgnoreCase(response.headers, "Content-Type");
+                long length = parseContentLength(
+                        DownloadFilenames.headerIgnoreCase(response.headers, "Content-Length"));
+                activity.handleExternalDownload(
+                        PublicBrowser.this, destination, disp, mime, length, response.body);
+            }
             @Override public void onCrash(GeckoSession current) {
                 activity.runOnUiThread(() -> {
                     if (session == current)
@@ -490,6 +514,22 @@ final class PublicBrowser {
                 });
             }
         });
+    }
+
+    private static void closeResponseQuietly(WebResponse response) {
+        if (response == null || response.body == null) return;
+        try {
+            response.body.close();
+        } catch (java.io.IOException ignored) {}
+    }
+
+    private static long parseContentLength(String header) {
+        if (header == null || header.trim().isEmpty()) return -1L;
+        try {
+            return Long.parseLong(header.trim());
+        } catch (NumberFormatException ignored) {
+            return -1L;
+        }
     }
 
     private void showPageActions(String link) {
