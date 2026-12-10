@@ -1038,6 +1038,32 @@ public final class MainActivity extends Activity {
         if (findTabByBrowser(owner) == currentTab()) updateToolbar();
     }
 
+    void browserPageStarted(PublicBrowser owner, String url) {
+        if (findTabByBrowser(owner) == currentTab()) updateToolbar();
+    }
+
+    void browserPageStopped(PublicBrowser owner, boolean success) {
+        if (findTabByBrowser(owner) == currentTab()) updateToolbar();
+    }
+
+    void browserProgress(PublicBrowser owner, int progress) {
+        if (findTabByBrowser(owner) == currentTab()) updateToolbar();
+    }
+
+    void browserSecurity(PublicBrowser owner, boolean isSecure) {
+        if (findTabByBrowser(owner) == currentTab()) updateToolbar();
+    }
+
+    void downloadFromContextMenu(String rawUrl) {
+        String target = Navigation.resultDestination(rawUrl);
+        if (!PublicBrowser.allows(target)) {
+            say("Download blocked by Jarvis content rules.");
+            return;
+        }
+        maybeRequestNotificationPermission();
+        downloads.enqueueUrl(target, null);
+    }
+
     void handleExternalDownload(
             PublicBrowser owner,
             String uri,

@@ -5,8 +5,11 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.os.Handler;
+import android.os.Looper;
 import android.view.ViewGroup;
 import android.widget.LinearLayout;
+import android.widget.Toast;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.net.URL;
@@ -24,6 +27,9 @@ import org.json.JSONObject;
 import org.mozilla.geckoview.*;
 
 final class PublicBrowser {
+    static final int FIND_FORWARD = GeckoSession.FINDER_FIND_FORWARD;
+    static final int FIND_BACKWARDS = GeckoSession.FINDER_FIND_BACKWARDS;
+
     private static final ThreadPoolExecutor SUGGESTIONS = (ThreadPoolExecutor) Executors.newFixedThreadPool(1);
     private static final ThreadPoolExecutor REDIRECTS = (ThreadPoolExecutor) Executors.newFixedThreadPool(2);
     private static final List<PublicBrowser> WAITING = new ArrayList<>();
@@ -40,6 +46,12 @@ final class PublicBrowser {
     private boolean canGoBack;
     private boolean canGoForward;
     private boolean loadedAnyPage;
+    private boolean loading;
+    private int loadProgress;
+    private boolean secure;
+    private boolean desktopMode;
+    private int findGeneration;
+    private String activeFindQuery;
     private final ArrayList<String[]> historyItems = new ArrayList<>();
     private int historyIndex = -1;
 
@@ -70,12 +82,21 @@ final class PublicBrowser {
 
     boolean canGoForward() { return canGoForward && online && session != null; }
 
+    boolean isLoading() { return loading; }
+
+    int progress() { return loadProgress; }
+
+    boolean isSecure() { return secure; }
+
+    boolean isDesktopMode() { return desktopMode; }
+
     List<String[]> sessionHistory() { return new ArrayList<>(historyItems); }
 
     int historyIndex() { return historyIndex; }
 
     boolean navigate(String address) {
         if (session == null || !online || !allows(address)) return false;
+        clearFindInPage();
         lastAttemptedUri = address;
         session.getSettings().setAllowJavascript(true);
         session.loadUri(address);
@@ -84,12 +105,80 @@ final class PublicBrowser {
 
     boolean reload() {
         if (session == null || !online) return false;
+        clearFindInPage();
         session.reload();
         return true;
     }
 
+    void stopLoading() {
+        if (session != null && online) session.stop();
+    }
+
+    boolean setDesktopMode(boolean enabled) {
+        if (desktopMode == enabled) return false;
+        desktopMode = enabled;
+        if (session != null) {
+            applyDesktopSettings(session);
+            if (online && session.isOpen()) {
+                clearFindInPage();
+                session.reload();
+            }
+        }
+        return true;
+    }
+
+    void findInPage(String query, int flags, Consumer<int[]> result) {
+        if (session == null || !online || query == null || query.isEmpty()) {
+            clearFindInPage();
+            if (result != null) activity.runOnUiThread(() -> result.accept(new int[]{0, 0}));
+            return;
+        }
+        final int gen = ++findGeneration;
+        activeFindQuery = query;
+        final GeckoSession targetSession = session;
+        SessionFinder finder = targetSession.getFinder();
+        finder.setDisplayFlags(GeckoSession.FINDER_DISPLAY_HIGHLIGHT_ALL);
+        finder.find(query, flags).accept(found -> {
+            if (session != targetSession || gen != findGeneration || !query.equals(activeFindQuery)) return;
+            int current = (found != null && found.found) ? found.current : 0;
+            int total = found != null ? found.total : 0;
+            if (result != null) {
+                activity.runOnUiThread(() -> {
+                    if (session == targetSession && gen == findGeneration && query.equals(activeFindQuery)) {
+                        result.accept(new int[]{current, total});
+                    }
+                });
+            }
+        }, error -> {
+            if (result != null && session == targetSession && gen == findGeneration) {
+                activity.runOnUiThread(() -> result.accept(new int[]{0, 0}));
+            }
+        });
+    }
+
+    void clearFindInPage() {
+        findGeneration++;
+        activeFindQuery = null;
+        if (session != null) session.getFinder().clear();
+    }
+
+    static void clearBrowsingData(boolean clearCache, boolean clearCookies, Runnable onDone) {
+        final Handler main = new Handler(Looper.getMainLooper());
+        long flags = 0L;
+        if (clearCache) flags |= StorageController.ClearFlags.ALL_CACHES;
+        if (clearCookies) flags |= StorageController.ClearFlags.COOKIES | StorageController.ClearFlags.SITE_DATA;
+        if (runtime == null || flags == 0L) {
+            if (onDone != null) main.post(onDone);
+            return;
+        }
+        runtime.getStorageController().clearData(flags).accept(
+                ignored -> { if (onDone != null) main.post(onDone); },
+                ignored -> { if (onDone != null) main.post(onDone); });
+    }
+
     boolean gotoHistoryIndex(int index) {
         if (session == null || !online || index < 0 || index >= historyItems.size()) return false;
+        clearFindInPage();
         session.gotoHistoryIndex(index);
         return true;
     }
@@ -110,6 +199,7 @@ final class PublicBrowser {
     }
 
     void detach() {
+        clearFindInPage();
         if (view != null) {
             view.releaseSession();
             if (view.getParent() instanceof ViewGroup) ((ViewGroup) view.getParent()).removeView(view);
@@ -254,13 +344,30 @@ final class PublicBrowser {
                 });
     }
 
-    private static GeckoSessionSettings defaultSessionSettings() {
+    private GeckoSessionSettings defaultSessionSettings() {
         return new GeckoSessionSettings.Builder()
                 .usePrivateMode(false)
                 .allowJavascript(true)
                 .useTrackingProtection(false)
                 .suspendMediaWhenInactive(true)
+                .userAgentMode(desktopMode
+                        ? GeckoSessionSettings.USER_AGENT_MODE_DESKTOP
+                        : GeckoSessionSettings.USER_AGENT_MODE_MOBILE)
+                .viewportMode(desktopMode
+                        ? GeckoSessionSettings.VIEWPORT_MODE_DESKTOP
+                        : GeckoSessionSettings.VIEWPORT_MODE_MOBILE)
                 .build();
+    }
+
+    private void applyDesktopSettings(GeckoSession targetSession) {
+        if (targetSession == null) return;
+        GeckoSessionSettings s = targetSession.getSettings();
+        s.setUserAgentMode(desktopMode
+                ? GeckoSessionSettings.USER_AGENT_MODE_DESKTOP
+                : GeckoSessionSettings.USER_AGENT_MODE_MOBILE);
+        s.setViewportMode(desktopMode
+                ? GeckoSessionSettings.VIEWPORT_MODE_DESKTOP
+                : GeckoSessionSettings.VIEWPORT_MODE_MOBILE);
     }
 
     GeckoSession prepareChildSession(String initialUri) {
@@ -471,14 +578,17 @@ final class PublicBrowser {
             }
             @Override public void onContextMenu(GeckoSession current, int x, int y, ContextElement element) {
                 String elementLink = element == null ? null : Navigation.resultDestination(element.linkUri);
-                if (allows(elementLink)) {
-                    showPageActions(elementLink);
-                } else if (Navigation.isGoogleRedirect(elementLink)) {
-                    resolveGoogleRedirect(elementLink, resolved -> {
+                String srcLink = (elementLink == null && element != null)
+                        ? Navigation.resultDestination(element.srcUri) : null;
+                String candidate = elementLink != null ? elementLink : srcLink;
+                if (allows(candidate)) {
+                    showPageActions(candidate);
+                } else if (Navigation.isGoogleRedirect(candidate)) {
+                    resolveGoogleRedirect(candidate, resolved -> {
                         if (activity.isDestroyed() || session != current) return;
                         if (allows(resolved)) showPageActions(resolved);
                     });
-                } else if (element == null || element.linkUri == null) {
+                } else if (element == null || (element.linkUri == null && element.srcUri == null)) {
                     String currentAddress = activity.currentBrowserAddress();
                     if (allows(currentAddress)) showPageActions(currentAddress);
                 }
@@ -509,9 +619,37 @@ final class PublicBrowser {
             }
             @Override public void onCrash(GeckoSession current) {
                 activity.runOnUiThread(() -> {
-                    if (session == current)
+                    if (session == current) {
+                        loading = false;
+                        loadProgress = 0;
                         activity.browserLoadError(PublicBrowser.this, lastAttemptedUri, "The browser engine stopped.");
+                    }
                 });
+            }
+        });
+        targetSession.setProgressDelegate(new GeckoSession.ProgressDelegate() {
+            @Override public void onPageStart(GeckoSession current, String url) {
+                if (session != current) return;
+                clearFindInPage();
+                loading = true;
+                loadProgress = 10;
+                activity.browserPageStarted(PublicBrowser.this, Navigation.resultDestination(url));
+            }
+            @Override public void onPageStop(GeckoSession current, boolean success) {
+                if (session != current) return;
+                loading = false;
+                loadProgress = 100;
+                activity.browserPageStopped(PublicBrowser.this, success);
+            }
+            @Override public void onProgressChange(GeckoSession current, int progress) {
+                if (session != current) return;
+                loadProgress = Math.max(0, Math.min(100, progress));
+                activity.browserProgress(PublicBrowser.this, loadProgress);
+            }
+            @Override public void onSecurityChange(GeckoSession current, SecurityInformation securityInfo) {
+                if (session != current) return;
+                secure = securityInfo != null && securityInfo.isSecure;
+                activity.browserSecurity(PublicBrowser.this, secure);
             }
         });
     }
@@ -534,17 +672,25 @@ final class PublicBrowser {
 
     private void showPageActions(String link) {
         if (!allows(link)) return;
-        new AlertDialog.Builder(activity).setTitle("Page actions")
-                .setItems(new String[]{"Copy link", "Share link to Notion or Drive"}, (dialog, position) -> {
-                    if (position == 0) {
-                        ClipboardManager clipboard = activity.getSystemService(ClipboardManager.class);
-                        if (clipboard != null) clipboard.setPrimaryClip(ClipData.newPlainText("Jarvis link", link));
-                    } else {
-                        Intent share = new Intent(Intent.ACTION_SEND).setType("text/plain")
-                                .putExtra(Intent.EXTRA_TEXT, link);
-                        activity.startActivity(Intent.createChooser(share, "Share link"));
-                    }
-                }).show();
+        new AlertDialog.Builder(activity).setTitle(link)
+                .setItems(new String[]{"Open in new tab", "Download link", "Copy link address", "Share link"},
+                        (dialog, position) -> {
+                            if (position == 0) {
+                                activity.openNewTab(PublicBrowser.this, link);
+                            } else if (position == 1) {
+                                activity.downloadFromContextMenu(link);
+                            } else if (position == 2) {
+                                ClipboardManager clipboard = activity.getSystemService(ClipboardManager.class);
+                                if (clipboard != null) {
+                                    clipboard.setPrimaryClip(ClipData.newPlainText("Jarvis link", link));
+                                }
+                                Toast.makeText(activity, "Link copied", Toast.LENGTH_SHORT).show();
+                            } else {
+                                Intent share = new Intent(Intent.ACTION_SEND).setType("text/plain")
+                                        .putExtra(Intent.EXTRA_TEXT, link);
+                                activity.startActivity(Intent.createChooser(share, "Share link"));
+                            }
+                        }).show();
     }
 
     void resolveGoogleRedirect(String address, Consumer<String> result) {
@@ -630,6 +776,7 @@ final class PublicBrowser {
     }
 
     void close() {
+        clearFindInPage();
         pending = null;
         WAITING.remove(this);
         if (foreground == this) foreground = null;
@@ -642,6 +789,9 @@ final class PublicBrowser {
         canGoBack = false;
         canGoForward = false;
         loadedAnyPage = false;
+        loading = false;
+        loadProgress = 0;
+        secure = false;
         lastAttemptedUri = null;
         historyItems.clear();
         historyIndex = -1;
