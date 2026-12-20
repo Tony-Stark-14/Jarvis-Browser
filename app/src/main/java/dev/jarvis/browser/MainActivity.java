@@ -71,7 +71,9 @@ public final class MainActivity extends Activity {
     private BrowserStore store;
     private Downloads downloads;
     private boolean askedNotifications;
+    private boolean handledLaunchIntent;
     private int activeDownloadCount;
+    private final LinkedHashMap<String, BrowserStore.DownloadEntry> liveDownloads = new LinkedHashMap<>();
     private final ArrayList<PublicBrowser> deferredClosures = new ArrayList<>();
     private final ArrayList<TabState> tabs = new ArrayList<>();
     private int selected;
@@ -220,6 +222,7 @@ public final class MainActivity extends Activity {
         }
 
         ArrayList<String> restored = state == null ? null : state.getStringArrayList("tabs");
+        boolean restoredTabs = false;
         if (restored != null && !restored.isEmpty()) {
             for (String url : restored) {
                 TabState tab = new TabState();
@@ -229,10 +232,21 @@ public final class MainActivity extends Activity {
             }
             selected = Math.max(0, Math.min(tabs.size() - 1, state.getInt("tab")));
             restoreTab();
-        } else if (Intent.ACTION_VIEW.equals(getIntent().getAction())) {
-            tabs.add(new TabState());
+            restoredTabs = true;
+        }
+        boolean alreadyHandled = state != null && state.getBoolean("handledLaunchIntent", false);
+        if (Intent.ACTION_VIEW.equals(getIntent().getAction())
+                && getIntent().getDataString() != null && !alreadyHandled) {
+            handledLaunchIntent = true;
+            if (!restoredTabs) {
+                tabs.add(new TabState());
+            } else if (tabs.size() < 20) {
+                detachActiveBrowser();
+                tabs.add(new TabState());
+                selected = tabs.size() - 1;
+            }
             showAddress(getIntent().getDataString());
-        } else {
+        } else if (!restoredTabs) {
             tabs.add(new TabState());
             home();
         }
@@ -241,7 +255,8 @@ public final class MainActivity extends Activity {
     @Override protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        if (Intent.ACTION_VIEW.equals(intent.getAction())) {
+        if (Intent.ACTION_VIEW.equals(intent.getAction()) && intent.getDataString() != null) {
+            handledLaunchIntent = true;
             currentTab().opener = null;
             showAddress(intent.getDataString());
         }
@@ -266,6 +281,7 @@ public final class MainActivity extends Activity {
         for (TabState tab : tabs) savedTabs.add(tab.address);
         state.putStringArrayList("tabs", savedTabs);
         state.putInt("tab", selected);
+        state.putBoolean("handledLaunchIntent", handledLaunchIntent);
         super.onSaveInstanceState(state);
     }
 
@@ -785,7 +801,32 @@ public final class MainActivity extends Activity {
     private void showDownloads() {
         hideDownloadBanner();
         resetOverlay(Overlay.DOWNLOADS);
-        BrowserOverlays.renderDownloads(this, body, store.listDownloads(), overlayHost);
+        BrowserOverlays.renderDownloads(this, body, mergedDownloads(), overlayHost);
+    }
+
+    private void refreshDownloadsList() {
+        if (screen != Overlay.DOWNLOADS || body == null) return;
+        int scrollY = overlayScroll != null ? overlayScroll.getScrollY() : 0;
+        body.removeAllViews();
+        BrowserOverlays.renderDownloads(this, body, mergedDownloads(), overlayHost);
+        if (overlayScroll != null && scrollY > 0) {
+            overlayScroll.post(() -> {
+                if (screen == Overlay.DOWNLOADS && overlayScroll != null) {
+                    overlayScroll.scrollTo(0, scrollY);
+                }
+            });
+        }
+    }
+
+    private List<BrowserStore.DownloadEntry> mergedDownloads() {
+        List<BrowserStore.DownloadEntry> stored = store.listDownloads();
+        if (liveDownloads.isEmpty()) return stored;
+        ArrayList<BrowserStore.DownloadEntry> merged = new ArrayList<>(stored.size());
+        for (BrowserStore.DownloadEntry item : stored) {
+            BrowserStore.DownloadEntry live = liveDownloads.get(item.id);
+            merged.add(live != null ? live : item);
+        }
+        return merged;
     }
 
     private void showTabs() {
@@ -962,6 +1003,8 @@ public final class MainActivity extends Activity {
             showBlockedScreen(tab, tab.overlayAddress, tab.overlayReason);
         } else if (tab.overlay == Overlay.ERROR && tab.overlayAddress != null) {
             showErrorScreen(tab, tab.overlayAddress, tab.overlayReason);
+        } else if (tab.overlay == Overlay.DOWNLOADS) {
+            showDownloads();
         } else if (tab.browser != null && tab.browser.hasSession()) {
             revealActiveWebTab(tab);
         } else if (tab.address != null) {
@@ -1084,41 +1127,56 @@ public final class MainActivity extends Activity {
     }
 
     private void showAddress(String rawAddress) {
+        showAddress(rawAddress, true);
+    }
+
+    private void showAddress(String rawAddress, boolean allowExternalApp) {
         String address = Navigation.resultDestination(rawAddress);
         TabState tab = currentTab();
-        if (!PublicBrowser.allows(address)) {
-            if (Navigation.isGoogleRedirect(address) && PublicBrowser.supportsBrowsing()) {
-                detachActiveBrowser();
-                tab.overlay = Overlay.OPENING;
-                tab.overlayAddress = null;
-                tab.overlayReason = null;
-                tab.pendingAddress = address;
-                if (tab.browser == null) tab.browser = new PublicBrowser(this);
-                resetOverlay(Overlay.OPENING);
-                showOpeningLabel();
-                tab.browser.resolveGoogleRedirect(address, resolved -> {
-                    if (isDestroyed() || !tabs.contains(tab)) return;
-                    if (PublicBrowser.allows(resolved)) {
-                        if (tab == currentTab()) showAddress(resolved);
-                        else tab.address = resolved;
-                    } else {
-                        showBlockedScreen(tab, resolved, "This site is blocked by Jarvis content rules.");
-                    }
-                });
+        if (!PublicBrowser.supportsBrowsing()) {
+            ExternalLinks.Verdict offlineVerdict = ExternalLinks.classify(address);
+            if (allowExternalApp && (offlineVerdict == ExternalLinks.Verdict.ROUTE_EXTERNAL_APP
+                    || offlineVerdict == ExternalLinks.Verdict.INTENT_URI)) {
+                handleExternalNavigation(null, address, false);
                 return;
             }
-            showBlockedScreen(tab, address, PublicBrowser.supportsBrowsing()
-                    ? "This site is blocked by Jarvis content rules."
-                    : "Public browsing is disabled in the offline build.");
+            showBlockedScreen(tab, address, "Public browsing is disabled in the offline build.");
             return;
         }
+        ExternalLinks.Verdict verdict = ExternalLinks.classify(address);
+        if (verdict == ExternalLinks.Verdict.GOOGLE_REDIRECT) {
+            detachActiveBrowser();
+            tab.overlay = Overlay.OPENING;
+            tab.overlayAddress = null;
+            tab.overlayReason = null;
+            tab.pendingAddress = address;
+            if (tab.browser == null) tab.browser = new PublicBrowser(this);
+            resetOverlay(Overlay.OPENING);
+            showOpeningLabel();
+            tab.browser.resolveGoogleRedirect(address, resolved -> {
+                if (isDestroyed() || !tabs.contains(tab)) return;
+                handleResolvedRedirect(null, resolved, false);
+            });
+            return;
+        }
+        if (allowExternalApp && (verdict == ExternalLinks.Verdict.ROUTE_APP_STORE
+                || verdict == ExternalLinks.Verdict.ROUTE_EXTERNAL_APP
+                || verdict == ExternalLinks.Verdict.INTENT_URI)) {
+            handleExternalNavigation(null, address, false);
+            return;
+        }
+        if (verdict == ExternalLinks.Verdict.BLOCK_WEB || !PublicBrowser.allows(address)) {
+            showBlockedScreen(tab, address, "This site is blocked by Jarvis content rules.");
+            return;
+        }
+        boolean bypassAppStore = !allowExternalApp;
         detachOtherBrowsers(tab);
         tab.overlay = Overlay.OPENING;
         tab.overlayAddress = null;
         tab.overlayReason = null;
         tab.pendingAddress = address;
         if (tab.browser == null) tab.browser = new PublicBrowser(this);
-        if (tab.browser.navigate(address)) {
+        if (tab.browser.navigate(address, bypassAppStore)) {
             revealActiveWebTab(tab);
             return;
         }
@@ -1126,7 +1184,80 @@ public final class MainActivity extends Activity {
             resetOverlay(Overlay.OPENING);
             showOpeningLabel();
         }
-        tab.browser.open(address);
+        tab.browser.open(address, bypassAppStore);
+    }
+
+    void handleResolvedRedirect(PublicBrowser owner, String resolved, boolean newTab) {
+        if (isDestroyed()) return;
+        ExternalLinks.Verdict verdict = ExternalLinks.classify(resolved);
+        if (verdict == ExternalLinks.Verdict.ALLOW_WEB) {
+            if (newTab && owner != null) {
+                openNewTab(owner, resolved);
+            } else if (owner != null) {
+                if (!owner.navigate(resolved)) showAddress(resolved, true);
+            } else {
+                showAddress(resolved, true);
+            }
+            return;
+        }
+        if (verdict == ExternalLinks.Verdict.ROUTE_APP_STORE
+                || verdict == ExternalLinks.Verdict.ROUTE_EXTERNAL_APP
+                || verdict == ExternalLinks.Verdict.INTENT_URI) {
+            handleExternalNavigation(owner, resolved, newTab);
+            return;
+        }
+        if (owner != null) {
+            browserBlocked(owner, resolved, "This site is blocked by Jarvis content rules.");
+        } else {
+            showBlockedScreen(currentTab(), resolved, "This site is blocked by Jarvis content rules.");
+        }
+    }
+
+    void handleExternalNavigation(PublicBrowser owner, String rawUrl, boolean newTab) {
+        if (isDestroyed()) return;
+        AppLauncher.Result result = AppLauncher.launch(this, rawUrl);
+        TabState ownerTab = owner != null ? findTabByBrowser(owner) : currentTab();
+        if (result.status == AppLauncher.Status.LAUNCHED) {
+            if (owner != null && ownerTab != null && ownerTab.opener != null && !owner.hasLoadedPage()) {
+                closeChildTab(owner, false);
+            } else if (owner == null && ownerTab != null && ownerTab.overlay == Overlay.OPENING) {
+                if (ownerTab.browser != null && ownerTab.browser.hasLoadedPage()) {
+                    revealActiveWebTab(ownerTab);
+                } else {
+                    home();
+                }
+            }
+            return;
+        }
+        if (result.status == AppLauncher.Status.FALLBACK_WEB) {
+            String webUrl = result.fallbackWebUrl;
+            if (newTab && owner != null) {
+                openNewTab(owner, webUrl, false);
+            } else if (owner != null) {
+                if (!owner.navigate(webUrl, true)) showAddress(webUrl, false);
+            } else {
+                showAddress(webUrl, false);
+            }
+            return;
+        }
+        if (result.status == AppLauncher.Status.BLOCKED) {
+            if (owner != null) {
+                browserBlocked(owner, rawUrl, "This site is blocked by Jarvis content rules.");
+            } else {
+                showBlockedScreen(currentTab(), rawUrl, "This site is blocked by Jarvis content rules.");
+            }
+            return;
+        }
+        say("No app installed to open this link.");
+        if (owner != null && ownerTab != null && ownerTab.opener != null && !owner.hasLoadedPage()) {
+            closeChildTab(owner, false);
+        } else if (ownerTab != null && (owner == null || ownerTab.overlay == Overlay.OPENING)) {
+            if (ownerTab.browser != null && ownerTab.browser.hasLoadedPage()) {
+                revealActiveWebTab(ownerTab);
+            } else {
+                showErrorScreen(ownerTab, rawUrl, "No installed app can open this link.");
+            }
+        }
     }
 
     private void showOpeningLabel() {
@@ -1171,8 +1302,12 @@ public final class MainActivity extends Activity {
     }
 
     void openNewTab(PublicBrowser source, String address) {
+        openNewTab(source, address, true);
+    }
+
+    private void openNewTab(PublicBrowser source, String address, boolean allowExternalApp) {
         if (tabs.size() >= 20) {
-            showAddress(address);
+            showAddress(address, allowExternalApp);
             return;
         }
         TabState parent = findTabByBrowser(source);
@@ -1182,7 +1317,7 @@ public final class MainActivity extends Activity {
         int insertAt = parent != null ? tabs.indexOf(parent) + 1 : tabs.size();
         tabs.add(insertAt, child);
         selected = insertAt;
-        showAddress(address);
+        showAddress(address, allowExternalApp);
     }
 
     void closeChildTab(PublicBrowser source) {
@@ -1314,7 +1449,7 @@ public final class MainActivity extends Activity {
 
     void downloadFromContextMenu(String rawUrl) {
         String target = Navigation.resultDestination(rawUrl);
-        if (!PublicBrowser.allows(target)) {
+        if (!DownloadPolicy.isStreamableDownloadUri(target)) {
             say("Download blocked by Jarvis content rules.");
             return;
         }
@@ -1331,7 +1466,7 @@ public final class MainActivity extends Activity {
             long contentLength,
             InputStream bodyStream
     ) {
-        if (!PublicBrowser.allows(uri)) {
+        if (!DownloadPolicy.isStreamableDownloadUri(uri)) {
             if (bodyStream != null) try { bodyStream.close(); } catch (IOException ignored) {}
             return;
         }
@@ -1344,8 +1479,22 @@ public final class MainActivity extends Activity {
             activeDownloadCount++;
             downloads.enqueueWebResponse(uri, contentDisposition, mimeType, contentLength, bodyStream);
             TabState tab = findTabByBrowser(owner);
-            if (tab != null && tab.opener != null && tab.browser != null && !tab.browser.hasLoadedPage()) {
+            boolean hasOpener = tab != null && tab.opener != null;
+            boolean hasLoadedPage = tab != null && tab.browser != null && tab.browser.hasLoadedPage();
+            if (tab != null && tab.browser != null && DownloadPolicy.shouldAutoCloseChildDownloadTab(hasOpener, hasLoadedPage)) {
                 closeChildTab(tab.browser, true);
+            } else if (tab != null && tab.browser != null && DownloadPolicy.shouldOpenDownloadsOverlay(hasOpener, hasLoadedPage)) {
+                tab.browser.detach();
+                deferredClosures.add(tab.browser);
+                tab.browser = null;
+                tab.address = null;
+                tab.pendingAddress = null;
+                tab.title = null;
+                if (tab == currentTab()) {
+                    showDownloads();
+                } else {
+                    tab.overlay = Overlay.DOWNLOADS;
+                }
             }
         });
     }
@@ -1365,11 +1514,14 @@ public final class MainActivity extends Activity {
         boolean finished = BrowserStore.DownloadEntry.STATUS_COMPLETED.equals(entry.status)
                 || BrowserStore.DownloadEntry.STATUS_FAILED.equals(entry.status);
         if (finished) {
+            liveDownloads.remove(entry.id);
             activeDownloadCount = Math.max(0, activeDownloadCount - 1);
             if (activeDownloadCount == 0) closeDeferredBrowsers();
+        } else {
+            liveDownloads.put(entry.id, entry);
         }
         if (screen == Overlay.DOWNLOADS) {
-            showDownloads();
+            refreshDownloadsList();
         } else {
             updateDownloadBanner(entry);
         }

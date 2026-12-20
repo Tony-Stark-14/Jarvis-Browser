@@ -19,11 +19,15 @@ import android.provider.MediaStore;
 import android.provider.Settings;
 import android.webkit.MimeTypeMap;
 import android.widget.Toast;
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
+import java.util.Base64;
 import java.util.Locale;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
@@ -32,20 +36,69 @@ import java.util.concurrent.Executors;
 final class Downloads {
     private static final String CHANNEL_ID = "jarvis_downloads";
     private static final String APK_MIME = "application/vnd.android.package-archive";
+    private static final String MOBILE_UA =
+            "Mozilla/5.0 (Android 14; Mobile; rv:132.0) Gecko/132.0 Firefox/132.0";
 
     interface Listener {
         void onDownloadUpdated(BrowserStore.DownloadEntry entry);
     }
 
+    interface UrlFetcher {
+        FetchedResponse fetch(String url) throws IOException;
+    }
+
+    static final class FetchedResponse implements AutoCloseable {
+        final int statusCode;
+        final String location;
+        final String contentDisposition;
+        final String contentType;
+        final long contentLength;
+        final InputStream body;
+        private final AutoCloseable onClose;
+
+        FetchedResponse(
+                int statusCode,
+                String location,
+                String contentDisposition,
+                String contentType,
+                long contentLength,
+                InputStream body,
+                AutoCloseable onClose
+        ) {
+            this.statusCode = statusCode;
+            this.location = location;
+            this.contentDisposition = contentDisposition;
+            this.contentType = contentType;
+            this.contentLength = contentLength;
+            this.body = body;
+            this.onClose = onClose;
+        }
+
+        @Override public void close() {
+            closeQuietly(body);
+            if (onClose != null) {
+                try {
+                    onClose.close();
+                } catch (Exception ignored) {}
+            }
+        }
+    }
+
     private final Context appContext;
     private final BrowserStore store;
+    private final UrlFetcher fetcher;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final ExecutorService executor = Executors.newFixedThreadPool(2);
     private volatile Listener listener;
 
     Downloads(Context context, BrowserStore store) {
+        this(context, store, PublicBrowser.createUrlFetcher());
+    }
+
+    Downloads(Context context, BrowserStore store, UrlFetcher fetcher) {
         this.appContext = context.getApplicationContext();
         this.store = store;
+        this.fetcher = fetcher != null ? fetcher : Downloads::fetchViaHttpUrlConnection;
     }
 
     void setListener(Listener listener) {
@@ -53,12 +106,16 @@ final class Downloads {
     }
 
     void enqueueWebResponse(String uri, String contentDisposition, String mimeType, long contentLength, InputStream body) {
-        if (!Navigation.allows(uri)) {
+        if (!DownloadPolicy.isStreamableDownloadUri(uri)) {
             closeQuietly(body);
             return;
         }
         if (body == null) {
-            enqueueUrl(uri, mimeType);
+            if (uri != null && uri.trim().toLowerCase(Locale.ROOT).startsWith("data:")) {
+                enqueueDataUri(uri, contentDisposition, mimeType);
+            } else {
+                enqueueUrl(uri, mimeType);
+            }
             return;
         }
         final String id = UUID.randomUUID().toString();
@@ -81,9 +138,44 @@ final class Downloads {
         });
     }
 
+    private void enqueueDataUri(String dataUri, String contentDisposition, String hintedMime) {
+        int comma = dataUri.indexOf(',');
+        if (comma <= 5) return;
+        String meta = dataUri.substring(5, comma);
+        String payload = dataUri.substring(comma + 1);
+        boolean isBase64 = false;
+        String headerMime = hintedMime;
+        for (String part : meta.split(";")) {
+            String trimmed = part.trim();
+            if ("base64".equalsIgnoreCase(trimmed)) {
+                isBase64 = true;
+            } else if ((headerMime == null || headerMime.isEmpty()) && trimmed.contains("/")) {
+                headerMime = trimmed;
+            }
+        }
+        byte[] bytes;
+        try {
+            if (isBase64) {
+                bytes = Base64.getDecoder().decode(payload.replaceAll("\\s+", ""));
+            } else {
+                bytes = URLDecoder.decode(payload, "UTF-8").getBytes(StandardCharsets.UTF_8);
+            }
+        } catch (IllegalArgumentException | java.io.UnsupportedEncodingException ignored) {
+            String failedName = DownloadFilenames.resolveFilename(contentDisposition, null, headerMime);
+            markFailed(UUID.randomUUID().toString(), dataUri, failedName,
+                    effectiveMimeType(failedName, headerMime), -1L, 0L, System.currentTimeMillis());
+            return;
+        }
+        enqueueWebResponse(dataUri, contentDisposition, headerMime, bytes.length, new ByteArrayInputStream(bytes));
+    }
+
     void enqueueUrl(String rawUrl, String hintedMime) {
         String target = Navigation.resultDestination(rawUrl);
-        if (!Navigation.allows(target)) return;
+        if (!DownloadPolicy.isStreamableDownloadUri(target)) return;
+        if (target.trim().toLowerCase(Locale.ROOT).startsWith("data:")) {
+            enqueueDataUri(target, null, hintedMime);
+            return;
+        }
         final String id = UUID.randomUUID().toString();
         final String initialName = DownloadFilenames.resolveFilename(null, target, hintedMime);
         final String initialMime = effectiveMimeType(initialName, hintedMime);
@@ -95,53 +187,68 @@ final class Downloads {
         notifyListener(initial);
 
         executor.execute(() -> {
-            HttpURLConnection conn = null;
-            InputStream stream = null;
+            String current = target;
             try {
-                String current = target;
-                for (int hop = 0; hop < 6; hop++) {
-                    if (!Navigation.allows(current)) {
+                for (int hop = 0; hop <= DownloadPolicy.MAX_REDIRECT_HOPS; hop++) {
+                    if (!DownloadPolicy.isStreamableDownloadUri(current)) {
                         markFailed(id, current, initialName, initialMime, -1L, 0L, createdAt);
                         return;
                     }
-                    conn = (HttpURLConnection) new URL(current).openConnection();
-                    conn.setInstanceFollowRedirects(false);
-                    conn.setConnectTimeout(15000);
-                    conn.setReadTimeout(30000);
-                    int code = conn.getResponseCode();
-                    if (code >= 300 && code < 400) {
-                        String location = conn.getHeaderField("Location");
-                        conn.disconnect();
-                        if (location == null || location.trim().isEmpty()) {
+                    try (FetchedResponse resp = fetcher.fetch(current)) {
+                        if (DownloadPolicy.isRedirectStatus(resp.statusCode)) {
+                            String next = DownloadPolicy.resolveRedirectTarget(
+                                    current, resp.statusCode, resp.location, hop);
+                            if (next == null) {
+                                markFailed(id, current, initialName, initialMime, -1L, 0L, createdAt);
+                                return;
+                            }
+                            current = next;
+                            continue;
+                        }
+                        if (resp.statusCode < 200 || resp.statusCode >= 300 || resp.body == null) {
                             markFailed(id, current, initialName, initialMime, -1L, 0L, createdAt);
                             return;
                         }
-                        current = Navigation.resultDestination(new URL(new URL(current), location.trim()).toString());
-                        continue;
-                    }
-                    if (code < 200 || code >= 300) {
-                        conn.disconnect();
-                        markFailed(id, current, initialName, initialMime, -1L, 0L, createdAt);
+                        String type = (resp.contentType == null || resp.contentType.trim().isEmpty())
+                                ? hintedMime : resp.contentType;
+                        String resolvedName = DownloadFilenames.resolveFilename(
+                                resp.contentDisposition, current, type);
+                        String resolvedMime = effectiveMimeType(resolvedName, type);
+                        streamToMediaStore(
+                                id, current, resolvedName, resolvedMime, resp.contentLength, resp.body, createdAt);
                         return;
                     }
-                    String disp = conn.getHeaderField("Content-Disposition");
-                    String type = conn.getContentType();
-                    if (type == null || type.trim().isEmpty()) type = hintedMime;
-                    long total = conn.getContentLengthLong();
-                    String resolvedName = DownloadFilenames.resolveFilename(disp, current, type);
-                    String resolvedMime = effectiveMimeType(resolvedName, type);
-                    stream = conn.getInputStream();
-                    streamToMediaStore(id, current, resolvedName, resolvedMime, total, stream, createdAt);
-                    return;
                 }
                 markFailed(id, target, initialName, initialMime, -1L, 0L, createdAt);
             } catch (IOException | RuntimeException e) {
                 markFailed(id, target, initialName, initialMime, -1L, 0L, createdAt);
-            } finally {
-                closeQuietly(stream);
-                if (conn != null) conn.disconnect();
             }
         });
+    }
+
+    static FetchedResponse fetchViaHttpUrlConnection(String url) throws IOException {
+        HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
+        conn.setInstanceFollowRedirects(false);
+        conn.setConnectTimeout(15000);
+        conn.setReadTimeout(30000);
+        conn.setRequestProperty("User-Agent", MOBILE_UA);
+        conn.setRequestProperty("Accept", "*/*");
+        int code = conn.getResponseCode();
+        InputStream stream = null;
+        if (code >= 200 && code < 300) {
+            stream = conn.getInputStream();
+        } else {
+            InputStream err = conn.getErrorStream();
+            closeQuietly(err);
+        }
+        return new FetchedResponse(
+                code,
+                conn.getHeaderField("Location"),
+                conn.getHeaderField("Content-Disposition"),
+                conn.getContentType(),
+                conn.getContentLengthLong(),
+                stream,
+                conn::disconnect);
     }
 
     private void streamToMediaStore(
@@ -165,7 +272,16 @@ final class Downloads {
         long total = contentLength > 0 ? contentLength : -1L;
         long downloaded = 0L;
         try {
-            itemUri = resolver.insert(collection, values);
+            try {
+                itemUri = resolver.insert(collection, values);
+            } catch (IllegalArgumentException badMime) {
+                values.put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream");
+                itemUri = resolver.insert(collection, values);
+            }
+            if (itemUri == null) {
+                values.put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream");
+                itemUri = resolver.insert(collection, values);
+            }
             if (itemUri == null) throw new IOException("MediaStore insert returned null");
 
             long lastTick = 0L;
@@ -345,11 +461,8 @@ final class Downloads {
     }
 
     private static String effectiveMimeType(String filename, String rawMime) {
-        if (filename != null && filename.toLowerCase(Locale.ROOT).endsWith(".apk")) {
-            return APK_MIME;
-        }
-        String clean = DownloadFilenames.normalizeMime(rawMime);
-        if (clean != null && !"application/octet-stream".equals(clean)) return clean;
+        String normalized = DownloadPolicy.normalizeMediaStoreMime(filename, rawMime);
+        if (!"application/octet-stream".equals(normalized)) return normalized;
         if (filename != null) {
             int dot = filename.lastIndexOf('.');
             if (dot > 0 && dot < filename.length() - 1) {
@@ -358,7 +471,7 @@ final class Downloads {
                 if (mapped != null && !mapped.isEmpty()) return mapped;
             }
         }
-        return clean != null ? clean : "application/octet-stream";
+        return normalized;
     }
 
     private static void closeQuietly(InputStream input) {

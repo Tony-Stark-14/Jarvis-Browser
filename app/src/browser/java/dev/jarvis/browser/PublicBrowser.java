@@ -42,6 +42,8 @@ final class PublicBrowser {
     private GeckoSession session;
     private GeckoView view;
     private String pending;
+    private boolean pendingBypassAppStore;
+    private String allowWebOnce;
     private String lastAttemptedUri;
     private boolean canGoBack;
     private boolean canGoForward;
@@ -94,9 +96,45 @@ final class PublicBrowser {
 
     int historyIndex() { return historyIndex; }
 
+    static Downloads.UrlFetcher createUrlFetcher() {
+        return url -> {
+            GeckoRuntime activeRuntime = runtime;
+            if (activeRuntime != null) {
+                WebRequest request = new WebRequest.Builder(url)
+                        .header("Accept", "*/*")
+                        .build();
+                try {
+                    WebResponse response = new GeckoWebExecutor(activeRuntime)
+                            .fetch(request, GeckoWebExecutor.FETCH_FLAGS_NO_REDIRECTS)
+                            .poll(30000L);
+                    if (response != null) {
+                        String location = DownloadFilenames.headerIgnoreCase(response.headers, "Location");
+                        String disp = DownloadFilenames.headerIgnoreCase(response.headers, "Content-Disposition");
+                        String mime = DownloadFilenames.headerIgnoreCase(response.headers, "Content-Type");
+                        long len = parseContentLength(
+                                DownloadFilenames.headerIgnoreCase(response.headers, "Content-Length"));
+                        return new Downloads.FetchedResponse(
+                                response.statusCode, location, disp, mime, len, response.body, null);
+                    }
+                } catch (Throwable ignored) {
+                    // Fall back cleanly to HttpURLConnection below.
+                }
+            }
+            return Downloads.fetchViaHttpUrlConnection(url);
+        };
+    }
+
     boolean navigate(String address) {
-        if (session == null || !online || !allows(address)) return false;
+        return navigate(address, false);
+    }
+
+    boolean navigate(String address, boolean bypassAppStore) {
+        if (DownloadPolicy.shouldReopenSession(session != null, session != null && session.isOpen(), false)
+                || !online || !allows(address)) {
+            return false;
+        }
         clearFindInPage();
+        allowWebOnce = bypassAppStore ? address : null;
         lastAttemptedUri = address;
         session.getSettings().setAllowJavascript(true);
         session.loadUri(address);
@@ -250,9 +288,14 @@ final class PublicBrowser {
     }
 
     void open(String address) {
+        open(address, false);
+    }
+
+    void open(String address, boolean bypassAppStore) {
         close();
         foreground = this;
         pending = address;
+        pendingBypassAppStore = bypassAppStore;
         lastAttemptedUri = address;
         if (!WAITING.contains(this)) WAITING.add(this);
         if (!online && !filterStarting) {
@@ -382,7 +425,10 @@ final class PublicBrowser {
     private void begin() {
         if (pending == null || !online || !allows(pending)) return;
         String target = pending;
+        boolean bypassAppStore = pendingBypassAppStore;
         pending = null;
+        pendingBypassAppStore = false;
+        allowWebOnce = bypassAppStore ? target : null;
         lastAttemptedUri = target;
         LinearLayout container = activity.browserContainer(this, target);
         session = new GeckoSession(defaultSessionSettings());
@@ -398,32 +444,40 @@ final class PublicBrowser {
             @Override public GeckoResult<AllowOrDeny> onLoadRequest(GeckoSession current, LoadRequest request) {
                 if (session != current) return GeckoResult.fromValue(AllowOrDeny.DENY);
                 String rawUri = request.uri;
-                String destination = Navigation.resultDestination(rawUri);
-                boolean allowed = online && allows(destination);
+                String rawTrimmed = rawUri == null ? "" : rawUri.trim();
+                boolean blankUri = rawTrimmed.isEmpty() || "about:blank".equalsIgnoreCase(rawTrimmed);
                 if (request.target == TARGET_WINDOW_NEW) {
-                    boolean blankPopup = rawUri == null || rawUri.trim().isEmpty()
-                            || "about:blank".equalsIgnoreCase(rawUri.trim());
                     boolean triggerOk = request.triggerUri == null || allows(request.triggerUri);
-                    if (online && blankPopup && triggerOk) {
+                    if (online && blankUri && triggerOk) {
                         return GeckoResult.fromValue(AllowOrDeny.ALLOW);
                     }
-                    if (allowed && rawUri != null && rawUri.equals(destination)) {
+                    String destination = Navigation.resultDestination(rawUri);
+                    if (!online) {
+                        activity.runOnUiThread(() -> {
+                            if (session == current) {
+                                activity.browserBlocked(PublicBrowser.this, destination,
+                                        "This site is blocked by Jarvis content rules.");
+                            }
+                        });
+                        return GeckoResult.fromValue(AllowOrDeny.DENY);
+                    }
+                    ExternalLinks.Verdict verdict = ExternalLinks.classify(destination);
+                    if (verdict == ExternalLinks.Verdict.ALLOW_WEB && rawUri != null && rawUri.equals(destination)) {
                         return GeckoResult.fromValue(AllowOrDeny.ALLOW);
                     }
                     activity.runOnUiThread(() -> {
                         if (session != current) return;
-                        if (allowed && online) {
+                        if (verdict == ExternalLinks.Verdict.ALLOW_WEB) {
                             activity.openNewTab(PublicBrowser.this, destination);
-                        } else if (online && Navigation.isGoogleRedirect(destination)) {
+                        } else if (verdict == ExternalLinks.Verdict.GOOGLE_REDIRECT) {
                             resolveGoogleRedirect(destination, resolved -> {
                                 if (session != current) return;
-                                if (online && allows(resolved)) {
-                                    activity.openNewTab(PublicBrowser.this, resolved);
-                                } else {
-                                    activity.browserBlocked(PublicBrowser.this, resolved,
-                                            "This site is blocked by Jarvis content rules.");
-                                }
+                                activity.handleResolvedRedirect(PublicBrowser.this, resolved, true);
                             });
+                        } else if (verdict == ExternalLinks.Verdict.ROUTE_APP_STORE
+                                || verdict == ExternalLinks.Verdict.ROUTE_EXTERNAL_APP
+                                || verdict == ExternalLinks.Verdict.INTENT_URI) {
+                            activity.handleExternalNavigation(PublicBrowser.this, destination, true);
                         } else {
                             activity.browserBlocked(PublicBrowser.this, destination,
                                     "This site is blocked by Jarvis content rules.");
@@ -431,22 +485,46 @@ final class PublicBrowser {
                     });
                     return GeckoResult.fromValue(AllowOrDeny.DENY);
                 }
-                if (allowed && rawUri != null && rawUri.equals(destination)) {
+                if (online && blankUri && (request.triggerUri == null || allows(request.triggerUri))) {
+                    return GeckoResult.fromValue(AllowOrDeny.ALLOW);
+                }
+                String destination = Navigation.resultDestination(rawUri);
+                if (!online) {
+                    activity.runOnUiThread(() -> {
+                        if (session == current) {
+                            activity.browserBlocked(PublicBrowser.this, destination,
+                                    "This site is blocked by Jarvis content rules.");
+                        }
+                    });
+                    return GeckoResult.fromValue(AllowOrDeny.DENY);
+                }
+                if (allowWebOnce != null && allowWebOnce.equals(destination)) {
+                    allowWebOnce = null;
+                    if (allows(destination)) {
+                        lastAttemptedUri = destination;
+                        current.getSettings().setAllowJavascript(true);
+                        return GeckoResult.fromValue(AllowOrDeny.ALLOW);
+                    }
+                }
+                ExternalLinks.Verdict verdict = ExternalLinks.classify(destination);
+                if (verdict == ExternalLinks.Verdict.ALLOW_WEB && rawUri != null && rawUri.equals(destination)) {
                     lastAttemptedUri = destination;
                     current.getSettings().setAllowJavascript(true);
                     return GeckoResult.fromValue(AllowOrDeny.ALLOW);
                 }
                 activity.runOnUiThread(() -> {
                     if (session != current) return;
-                    if (allowed && online) {
+                    if (verdict == ExternalLinks.Verdict.ALLOW_WEB) {
                         navigate(destination);
-                    } else if (online && Navigation.isGoogleRedirect(destination)) {
+                    } else if (verdict == ExternalLinks.Verdict.GOOGLE_REDIRECT) {
                         resolveGoogleRedirect(destination, resolved -> {
                             if (session != current) return;
-                            if (online && allows(resolved)) navigate(resolved);
-                            else activity.browserBlocked(PublicBrowser.this, resolved,
-                                    "This site is blocked by Jarvis content rules.");
+                            activity.handleResolvedRedirect(PublicBrowser.this, resolved, false);
                         });
+                    } else if (verdict == ExternalLinks.Verdict.ROUTE_APP_STORE
+                            || verdict == ExternalLinks.Verdict.ROUTE_EXTERNAL_APP
+                            || verdict == ExternalLinks.Verdict.INTENT_URI) {
+                        activity.handleExternalNavigation(PublicBrowser.this, destination, false);
                     } else {
                         activity.browserBlocked(PublicBrowser.this, destination,
                                 "This site is blocked by Jarvis content rules.");
@@ -461,22 +539,26 @@ final class PublicBrowser {
                 String raw = uri == null ? "" : uri.trim();
                 boolean blankPopup = raw.isEmpty() || "about:blank".equalsIgnoreCase(raw);
                 String destination = blankPopup ? null : Navigation.resultDestination(raw);
-                if (!blankPopup && !allows(destination)) {
-                    if (Navigation.isGoogleRedirect(destination)) {
+                if (!blankPopup) {
+                    ExternalLinks.Verdict verdict = ExternalLinks.classify(destination);
+                    if (verdict == ExternalLinks.Verdict.GOOGLE_REDIRECT) {
                         resolveGoogleRedirect(destination, resolved -> {
                             if (session != current) return;
-                            if (online && allows(resolved)) {
-                                activity.openNewTab(PublicBrowser.this, resolved);
-                            } else {
-                                activity.browserBlocked(PublicBrowser.this, resolved,
-                                        "This site is blocked by Jarvis content rules.");
-                            }
+                            activity.handleResolvedRedirect(PublicBrowser.this, resolved, true);
                         });
-                    } else {
+                        return GeckoResult.fromValue(null);
+                    }
+                    if (verdict == ExternalLinks.Verdict.ROUTE_APP_STORE
+                            || verdict == ExternalLinks.Verdict.ROUTE_EXTERNAL_APP
+                            || verdict == ExternalLinks.Verdict.INTENT_URI) {
+                        activity.handleExternalNavigation(PublicBrowser.this, destination, true);
+                        return GeckoResult.fromValue(null);
+                    }
+                    if (verdict != ExternalLinks.Verdict.ALLOW_WEB) {
                         activity.browserBlocked(PublicBrowser.this, destination,
                                 "This site is blocked by Jarvis content rules.");
+                        return GeckoResult.fromValue(null);
                     }
-                    return GeckoResult.fromValue(null);
                 }
                 PublicBrowser child = activity.openChildTab(PublicBrowser.this, destination);
                 if (child == null) return GeckoResult.fromValue(null);
@@ -599,7 +681,7 @@ final class PublicBrowser {
                     return;
                 }
                 String destination = Navigation.resultDestination(response.uri);
-                if (!online || !allows(destination)) {
+                if (!online || !DownloadPolicy.isStreamableDownloadUri(destination)) {
                     closeResponseQuietly(response);
                     activity.runOnUiThread(() -> {
                         if (session == current && !activity.isDestroyed()) {
@@ -620,9 +702,23 @@ final class PublicBrowser {
             @Override public void onCrash(GeckoSession current) {
                 activity.runOnUiThread(() -> {
                     if (session == current) {
+                        session = null;
                         loading = false;
                         loadProgress = 0;
                         activity.browserLoadError(PublicBrowser.this, lastAttemptedUri, "The browser engine stopped.");
+                    }
+                });
+            }
+            @Override public void onKill(GeckoSession current) {
+                activity.runOnUiThread(() -> {
+                    if (session == current) {
+                        session = null;
+                        loading = false;
+                        loadProgress = 0;
+                        if (view != null && foreground == PublicBrowser.this) {
+                            activity.browserLoadError(PublicBrowser.this, lastAttemptedUri,
+                                    "The tab was suspended. Tap Try again to reload.");
+                        }
                     }
                 });
             }
@@ -672,14 +768,24 @@ final class PublicBrowser {
 
     private void showPageActions(String link) {
         if (!allows(link)) return;
+        boolean canOpenInApp = AppLauncher.canOpenInApp(activity, link);
+        ArrayList<String> labels = new ArrayList<>();
+        if (canOpenInApp) labels.add("Open in app");
+        labels.add("Open in new tab");
+        labels.add("Download link");
+        labels.add("Copy link address");
+        labels.add("Share link");
         new AlertDialog.Builder(activity).setTitle(link)
-                .setItems(new String[]{"Open in new tab", "Download link", "Copy link address", "Share link"},
+                .setItems(labels.toArray(new String[0]),
                         (dialog, position) -> {
-                            if (position == 0) {
+                            String chosen = labels.get(position);
+                            if ("Open in app".equals(chosen)) {
+                                activity.handleExternalNavigation(PublicBrowser.this, link, false);
+                            } else if ("Open in new tab".equals(chosen)) {
                                 activity.openNewTab(PublicBrowser.this, link);
-                            } else if (position == 1) {
+                            } else if ("Download link".equals(chosen)) {
                                 activity.downloadFromContextMenu(link);
-                            } else if (position == 2) {
+                            } else if ("Copy link address".equals(chosen)) {
                                 ClipboardManager clipboard = activity.getSystemService(ClipboardManager.class);
                                 if (clipboard != null) {
                                     clipboard.setPrimaryClip(ClipData.newPlainText("Jarvis link", link));
@@ -714,7 +820,8 @@ final class PublicBrowser {
                         String location = connection.getHeaderField("Location");
                         if (!drainQuietly(connection.getInputStream())) disconnect = true;
                         if (location != null && !location.trim().isEmpty()) {
-                            String candidate = new URL(new URL(resolved), location.trim()).toString();
+                            String candidate = Navigation.resolveLocation(resolved, location);
+                            if (candidate == null) break;
                             resolved = Navigation.resultDestination(candidate);
                             continue;
                         }
@@ -778,6 +885,8 @@ final class PublicBrowser {
     void close() {
         clearFindInPage();
         pending = null;
+        pendingBypassAppStore = false;
+        allowWebOnce = null;
         WAITING.remove(this);
         if (foreground == this) foreground = null;
         if (view != null) {

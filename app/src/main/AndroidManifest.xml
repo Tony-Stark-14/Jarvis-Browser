@@ -1,4 +1,16 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.VIEW"/>
+            <category android:name="android.intent.category.BROWSABLE"/>
+            <data android:scheme="https"/>
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW"/>
+            <category android:name="android.intent.category.BROWSABLE"/>
+            <data android:scheme="market"/>
+        </intent>
+    </queries>
     <application android:allowBackup="false" android:usesCleartextTraffic="false"
         android:label="${jarvisLabel}" android:icon="@drawable/jarvis"
         android:theme="@android:style/Theme.Material.NoActionBar">
