@@ -438,12 +438,18 @@ final class BrowserStore {
                     }
                 }
 
+                boolean reconciledDownloads = false;
                 for (Object item : asList(root.get("downloads"))) {
                     Map<String, Object> m = asMap(item);
                     if (m == null) continue;
                     String id = trimToNull(asString(m.get("id")));
                     String filename = trimToNull(asString(m.get("filename")));
                     if (id == null || filename == null) continue;
+                    String rawStatus = normalizeStatus(asString(m.get("status")));
+                    if (DownloadEntry.STATUS_IN_PROGRESS.equals(rawStatus)) {
+                        rawStatus = DownloadEntry.STATUS_FAILED;
+                        reconciledDownloads = true;
+                    }
                     downloads.add(new DownloadEntry(
                             id,
                             asString(m.get("uri")),
@@ -452,9 +458,12 @@ final class BrowserStore {
                             asString(m.get("mediaUri")),
                             asLong(m.get("totalBytes"), -1L),
                             asLong(m.get("downloadedBytes"), 0L),
-                            normalizeStatus(asString(m.get("status"))),
+                            rawStatus,
                             asLong(m.get("createdAt"), 0L)));
                     if (downloads.size() >= MAX_DOWNLOADS) break;
+                }
+                if (reconciledDownloads) {
+                    persistLocked();
                 }
             }
         } catch (IOException | RuntimeException ignored) {

@@ -138,7 +138,25 @@ public final class BrowserStoreSmoke {
         require(reloaded.removeDownload("dl-1"));
         require(reloaded.listDownloads().isEmpty());
 
-        // 8. Corrupt JSON recovery (falls back safely without crashing)
+        // 8. Cold-start reconciliation marks leftover IN_PROGRESS downloads as FAILED
+        BrowserStore.DownloadEntry stuck = new BrowserStore.DownloadEntry(
+                "dl-stuck",
+                "https://github.com/Tony-Stark-14/Jarvis-Browser/releases/download/v0.4.1/Jarvis.apk",
+                "Jarvis.apk",
+                "application/vnd.android.package-archive",
+                null,
+                1024L,
+                512L,
+                BrowserStore.DownloadEntry.STATUS_IN_PROGRESS,
+                123457L
+        );
+        reloaded.upsertDownload(stuck);
+        reloaded.flush();
+        BrowserStore restarted = BrowserStore.openFile(storeFile.toFile());
+        require(restarted.listDownloads().size() == 1);
+        require(BrowserStore.DownloadEntry.STATUS_FAILED.equals(restarted.listDownloads().get(0).status));
+
+        // 9. Corrupt JSON recovery (falls back safely without crashing)
         Files.writeString(storeFile, "{corrupt json [:::\u0000", StandardCharsets.UTF_8);
         BrowserStore recovered = BrowserStore.openFile(storeFile.toFile());
         require(recovered.listHistory().isEmpty());

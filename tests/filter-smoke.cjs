@@ -62,4 +62,9 @@ for (const req of [
 }
 assert.equal(inspect({url: 'https://www.youtube.com/embed/123', type: 'sub_frame', method: 'GET'}).cancel, true);
 assert.equal(inspect({url: 'https://www.pornhub.com/embed/123', type: 'sub_frame', method: 'GET'}).cancel, true);
+assert.equal(inspect({url: 'blob:https://example.org/550e8400-e29b-41d4-a716-446655440000', type: 'other', method: 'GET'}).cancel, false);
+assert.equal(inspect({url: 'blob:https://youtube.com/550e8400-e29b-41d4-a716-446655440000', type: 'other', method: 'GET'}).cancel, true);
+assert.equal(inspect({url: 'blob:https://pornhub.com/1234', type: 'other', method: 'GET'}).cancel, true);
+assert.equal(inspect({url: 'data:text/html,<script>alert(1)</script>', type: 'main_frame', method: 'GET'}).cancel, true);
+assert.equal(inspect({url: 'javascript:alert(1)', type: 'main_frame', method: 'GET'}).cancel, true);
 console.log('WebExtension request policy passed');

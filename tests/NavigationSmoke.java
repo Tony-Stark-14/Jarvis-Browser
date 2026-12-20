@@ -23,6 +23,18 @@ public final class NavigationSmoke {
                 "https://www.google.com/url?sa=t&url=CAESXwTest&uoh=2")));
         require(!Navigation.isGoogleRedirect("https://www.google.com/search?q=test"));
         require(Navigation.resultDestination(null) == null);
+        require("chatgpt://connector/oauth_callback/o4P1Z".equals(Navigation.resolveLocation(
+                "https://www.google.com/url?sa=t&url=CAESXwTest",
+                "chatgpt://connector/oauth_callback/o4P1Z")));
+        require("market://details?id=com.openai.chatgpt".equals(Navigation.resolveLocation(
+                "https://www.google.com/url?sa=t&url=CAESXwTest",
+                "market://details?id=com.openai.chatgpt")));
+        require("intent://details?id=com.openai.chatgpt#Intent;scheme=market;end".equals(Navigation.resolveLocation(
+                "https://www.google.com/url?sa=t&url=CAESXwTest",
+                "intent://details?id=com.openai.chatgpt#Intent;scheme=market;end")));
+        require("https://example.org/next/file.apk".equals(Navigation.resolveLocation(
+                "https://example.org/releases/latest",
+                "/next/file.apk")));
         for (String allowed : new String[]{
                 "https://dhamma.org/", "https://www.dhamma.org/en/courses/search",
                 "https://en.wikipedia.org/wiki/Vipassan%C4%81", "https://example.org/",

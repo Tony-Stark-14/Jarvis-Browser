@@ -125,22 +125,34 @@ function isBlockedHost(rawHost) {
     return cacheHost(host, false);
 }
 
+function isAllowedHttpUrl(target) {
+    const schemeOk = target.protocol === "https:" || target.protocol === "http:"
+        || target.protocol === "wss:" || target.protocol === "ws:";
+    if (!schemeOk || target.username || target.password || isBlockedHost(target.hostname)) {
+        return false;
+    }
+    if ((target.hostname === "google.com" || target.hostname.endsWith(".google.com"))
+            && target.pathname === "/url") {
+        return false;
+    }
+    return true;
+}
+
 browser.webRequest.onBeforeRequest.addListener(request => {
     try {
         if (!request || typeof request.url !== "string" || request.url.includes("\\")) {
             return { cancel: true };
         }
         const target = new URL(request.url);
-        const schemeOk = target.protocol === "https:" || target.protocol === "http:"
-            || target.protocol === "wss:" || target.protocol === "ws:";
-        if (!schemeOk || target.username || target.password || isBlockedHost(target.hostname)) {
-            return { cancel: true };
+        if (target.protocol === "blob:") {
+            const inner = new URL(request.url.slice(5));
+            const innerSchemeOk = inner.protocol === "https:" || inner.protocol === "http:";
+            if (!innerSchemeOk || !isAllowedHttpUrl(inner)) {
+                return { cancel: true };
+            }
+            return { cancel: false };
         }
-        if ((target.hostname === "google.com" || target.hostname.endsWith(".google.com"))
-                && target.pathname === "/url") {
-            return { cancel: true };
-        }
-        return { cancel: false };
+        return { cancel: !isAllowedHttpUrl(target) };
     } catch {
         return { cancel: true };
     }

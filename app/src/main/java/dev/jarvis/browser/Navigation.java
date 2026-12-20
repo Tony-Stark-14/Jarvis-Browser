@@ -1,6 +1,8 @@
 package dev.jarvis.browser;
 
 import java.io.UnsupportedEncodingException;
+import java.net.URI;
+import java.net.URL;
 import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.util.ArrayDeque;
@@ -245,6 +247,37 @@ final class Navigation {
     static boolean isGoogleSearch(String address) {
         ParsedUrl uri = parseWebUrl(address);
         return uri != null && "www.google.com".equalsIgnoreCase(uri.host) && "/search".equals(uri.normalizedPath);
+    }
+
+    static String resolveLocation(String baseUrl, String location) {
+        if (location == null) return null;
+        String trimmed = location.trim();
+        if (trimmed.isEmpty()) return null;
+        if (SCHEME.matcher(trimmed).matches() || trimmed.contains("://")) {
+            return trimmed;
+        }
+        if (baseUrl == null || baseUrl.trim().isEmpty()) return null;
+        try {
+            return URI.create(baseUrl.trim()).resolve(trimmed).toString();
+        } catch (IllegalArgumentException ignored) {
+            try {
+                return new URL(new URL(baseUrl.trim()), trimmed).toString();
+            } catch (java.net.MalformedURLException ignored2) {
+                return null;
+            }
+        }
+    }
+
+    static boolean isBlockedKeyword(String rawValue) {
+        if (rawValue == null || rawValue.isEmpty()) return false;
+        String lower = rawValue.toLowerCase(Locale.ROOT);
+        for (String substring : BLOCKED_HOST_SUBSTRINGS) {
+            if (lower.contains(substring)) return true;
+        }
+        for (String segment : lower.split("[./:_-]+")) {
+            if (BLOCKED_HOST_TOKENS.contains(segment)) return true;
+        }
+        return false;
     }
 
     static String hostOf(String address) {
